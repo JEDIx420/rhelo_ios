@@ -11,7 +11,7 @@ import {
   BookMarked,
   Settings,
   Notebook,
-  Plug,
+  Menu,
 } from "lucide-react";
 
 const NAV_ITEMS = [
@@ -22,7 +22,6 @@ const NAV_ITEMS = [
   { id: "people", label: "People", icon: Users },
   { id: "dictionary", label: "Dictionary", icon: BookMarked },
   { id: "sessions", label: "Sessions", icon: Notebook },
-  { id: "mcp", label: "MCP", icon: Plug },
 ];
 
 export default function Sidebar({
@@ -32,17 +31,16 @@ export default function Sidebar({
   activeView: string;
   onViewChange: (view: string) => void;
 }) {
-  const [hovered, setHovered] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   return (
+    <>
     <motion.aside
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      animate={{ width: hovered ? 240 : 72 }}
+      animate={{ width: expanded ? 240 : 72 }}
       transition={{ duration: 0.2, ease: "easeInOut" }}
-      className="relative h-full flex flex-col items-center border-r border-slate-200 bg-white shrink-0 z-20"
+      className="relative hidden h-full flex-col items-center border-r border-slate-200 bg-white shrink-0 z-20 md:flex"
     >
-      {/* Brand Header - Height strictly matched to top navbar (64px / h-16) */}
+      {/* Brand Header */}
       <div className="h-16 w-full px-4.5 border-b border-slate-200 flex items-center shrink-0">
         <div
           className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 bg-slate-50 border border-slate-200/60 shadow-xs"
@@ -50,7 +48,7 @@ export default function Sidebar({
           <img src="/rhelologo.png" alt="rhelo" className="w-7 h-7 object-contain" />
         </div>
         <AnimatePresence>
-          {hovered && (
+          {expanded && (
             <motion.span
               initial={{ opacity: 0, x: -8 }}
               animate={{ opacity: 1, x: 0 }}
@@ -67,7 +65,7 @@ export default function Sidebar({
       </div>
 
       {/* Main Navigation links - spaced out starting from top */}
-      <nav className="flex flex-col gap-3 w-full px-3.5 pt-6 flex-1 justify-start">
+      <nav className="flex w-full flex-1 flex-col justify-evenly gap-2 px-3.5 py-4">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeView === item.id;
@@ -76,13 +74,13 @@ export default function Sidebar({
               key={item.id}
               onClick={() => onViewChange(item.id)}
               className={`flex items-center rounded-xl transition-all duration-200 cursor-pointer relative group w-full py-3.5 ${
-                hovered ? "justify-start px-4 gap-3.5" : "justify-center px-0"
+                expanded ? "justify-start px-4 gap-3.5" : "justify-center px-0"
               } ${
                 isActive
                   ? "bg-blue-50 text-blue-600 font-semibold"
                   : "text-slate-500 hover:bg-slate-50 hover:text-slate-800"
               }`}
-              title={hovered ? "" : item.label}
+              title={expanded ? "" : item.label}
             >
               <Icon
                 size={20}
@@ -90,7 +88,7 @@ export default function Sidebar({
               />
               
               <AnimatePresence>
-                {hovered && (
+                {expanded && (
                   <motion.span
                     initial={{ opacity: 0, x: -5 }}
                     animate={{ opacity: 1, x: 0 }}
@@ -117,17 +115,28 @@ export default function Sidebar({
       </nav>
 
       {/* Bottom Section - Settings aligned at the bottom */}
-      <div className="w-full px-3 pt-3 pb-5 border-t border-slate-200 shrink-0">
+      <div className="w-full space-y-2 border-t border-slate-200 px-3 pb-5 pt-3 shrink-0">
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          aria-label={expanded ? "Collapse navigation" : "Expand navigation"}
+          aria-expanded={expanded}
+          className={`flex min-h-11 w-full items-center rounded-xl text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-800 ${expanded ? "justify-start gap-3.5 px-4" : "justify-center"}`}
+          title={expanded ? "Collapse navigation" : "Expand navigation"}
+        >
+          <Menu size={20} className="shrink-0" />
+          {expanded && <span className="text-sm font-semibold">Collapse</span>}
+        </button>
         <button
           onClick={() => onViewChange("settings")}
           className={`flex items-center rounded-xl transition-all duration-200 cursor-pointer relative group w-full py-3.5 ${
-            hovered ? "justify-start px-4 gap-3.5" : "justify-center px-0"
+            expanded ? "justify-start px-4 gap-3.5" : "justify-center px-0"
           } ${
             activeView === "settings"
               ? "bg-blue-50 text-blue-600 font-semibold"
               : "text-slate-500 hover:bg-slate-50 hover:text-slate-800"
           }`}
-          title={hovered ? "" : "Settings"}
+          title={expanded ? "" : "Settings"}
         >
           <Settings
             size={20}
@@ -135,7 +144,7 @@ export default function Sidebar({
           />
           
           <AnimatePresence>
-            {hovered && (
+            {expanded && (
               <motion.span
                 initial={{ opacity: 0, x: -5 }}
                 animate={{ opacity: 1, x: 0 }}
@@ -159,5 +168,23 @@ export default function Sidebar({
         </button>
       </div>
     </motion.aside>
+    <nav className="fixed inset-x-0 bottom-0 z-[1800] flex h-[calc(4.75rem+env(safe-area-inset-bottom))] items-start gap-1 overflow-x-auto border-t border-slate-200 bg-white/95 px-2 pt-2 shadow-[0_-8px_30px_rgba(15,23,42,0.06)] backdrop-blur-xl md:hidden">
+      {[...NAV_ITEMS, { id: "settings", label: "Settings", icon: Settings }].map((item) => {
+        const Icon = item.icon;
+        const isActive = activeView === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onViewChange(item.id)}
+            className={`flex min-w-[4.25rem] flex-1 flex-col items-center gap-1 rounded-xl px-2 py-2 text-[10px] font-bold ${isActive ? "bg-blue-50 text-blue-700" : "text-slate-500"}`}
+          >
+            <Icon size={20} />
+            <span>{item.label}</span>
+          </button>
+        );
+      })}
+    </nav>
+    </>
   );
 }

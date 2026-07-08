@@ -1,21 +1,30 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tts::Tts;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 mod research;
 
-struct WhisperModelState {
-    context: Mutex<Option<WhisperContext>>,
-    initialization_error: Option<String>,
+#[derive(Clone, Serialize)]
+pub struct BackendStatus {
+    pub database: String,
+    pub whisper: String,
+    pub tts: String,
 }
 
-pub(crate) struct DatabaseState {
-    path: PathBuf,
+pub(crate) struct AppState {
+    status: Mutex<BackendStatus>,
+    database_path: Mutex<Option<PathBuf>>,
+    whisper_context: Arc<Mutex<Option<WhisperContext>>>,
+    whisper_error: Mutex<Option<String>>,
+}
+
+struct TtsState {
+    engine: Mutex<Option<Tts>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +112,51 @@ pub(crate) fn open_database(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+pub(crate) fn database_path(state: &AppState) -> Result<PathBuf, String> {
+    let status = state
+        .status
+        .lock()
+        .map_err(|_| "Failed to lock backend status".to_string())?
+        .database
+        .clone();
+    if status == "failed" {
+        return Err("BACKEND_FAILED".to_string());
+    }
+
+    state
+        .database_path
+        .lock()
+        .map_err(|_| "Failed to lock database state".to_string())?
+        .clone()
+        .ok_or_else(|| "BACKEND_NOT_READY".to_string())
+}
+
+fn update_backend_status(
+    app: &tauri::AppHandle,
+    update: impl FnOnce(&mut BackendStatus),
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut status = state
+            .status
+            .lock()
+            .map_err(|_| "Failed to lock backend status".to_string())?;
+        update(&mut status);
+        status.clone()
+    };
+    app.emit("rhelo-backend-updated", snapshot)
+        .map_err(|error| format!("Failed to emit backend status: {error}"))
+}
+
+#[tauri::command]
+fn get_backend_status(state: tauri::State<'_, AppState>) -> Result<BackendStatus, String> {
+    state
+        .status
+        .lock()
+        .map_err(|_| "Failed to lock backend status".to_string())
+        .map(|status| status.clone())
+}
+
 fn read_session(connection: &Connection, session_id: &str) -> Result<Option<Session>, String> {
     connection
         .query_row(
@@ -134,7 +188,7 @@ fn fetch_chapter(
     book: String,
     chapter: i64,
     translation_code: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<ChapterResponse, String> {
     let book = book.trim().to_ascii_uppercase();
     if book.is_empty() {
@@ -145,7 +199,7 @@ fn fetch_chapter(
     }
 
     let translation_code = normalize_english_translation(translation_code.as_deref());
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut statement = connection
         .prepare(
             "SELECT
@@ -236,8 +290,8 @@ fn fetch_chapter(
 }
 
 #[tauri::command]
-fn fetch_sessions(state: tauri::State<'_, DatabaseState>) -> Result<SessionsResponse, String> {
-    let connection = open_database(&state.path)?;
+fn fetch_sessions(state: tauri::State<'_, AppState>) -> Result<SessionsResponse, String> {
+    let connection = open_database(&database_path(&state)?)?;
     let mut statement = connection
         .prepare(
             "SELECT session_id, title, content, updated_at FROM sessions ORDER BY updated_at DESC",
@@ -262,9 +316,9 @@ fn fetch_sessions(state: tauri::State<'_, DatabaseState>) -> Result<SessionsResp
 fn create_session(
     title: String,
     content: String,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<CreateSessionResponse, String> {
-    let mut connection = open_database(&state.path)?;
+    let mut connection = open_database(&database_path(&state)?)?;
     let transaction = connection
         .transaction()
         .map_err(|error| format!("Failed to start the create-session transaction: {error}"))?;
@@ -291,9 +345,9 @@ fn update_session(
     session_id: String,
     title: String,
     content: String,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<UpdateSessionResponse, String> {
-    let mut connection = open_database(&state.path)?;
+    let mut connection = open_database(&database_path(&state)?)?;
     let transaction = connection
         .transaction()
         .map_err(|error| format!("Failed to start the update-session transaction: {error}"))?;
@@ -320,9 +374,9 @@ fn update_session(
 #[tauri::command]
 fn delete_session(
     session_id: String,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<DeleteSessionResponse, String> {
-    let mut connection = open_database(&state.path)?;
+    let mut connection = open_database(&database_path(&state)?)?;
     let transaction = connection
         .transaction()
         .map_err(|error| format!("Failed to start the delete-session transaction: {error}"))?;
@@ -341,7 +395,7 @@ fn delete_session(
     })
 }
 
-fn prepare_database(app: &mut tauri::App) -> Result<PathBuf, String> {
+fn prepare_database(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     // 1. Resolve source and destination DB paths
     let db_src = app
         .path()
@@ -374,9 +428,15 @@ fn prepare_database(app: &mut tauri::App) -> Result<PathBuf, String> {
 fn speak_text(
     text: String,
     lang: String,
-    tts_state: tauri::State<'_, Mutex<Tts>>,
+    tts_state: tauri::State<'_, TtsState>,
 ) -> Result<(), String> {
-    let mut tts = tts_state.lock().map_err(|_| "Failed to lock TTS state")?;
+    let mut tts_guard = tts_state
+        .engine
+        .lock()
+        .map_err(|_| "Failed to lock TTS state")?;
+    let tts = tts_guard
+        .as_mut()
+        .ok_or_else(|| "TTS_UNAVAILABLE".to_string())?;
     let target_lang = lang.to_lowercase().replace('_', "-");
     let base_lang = target_lang.split('-').next().unwrap_or("");
     if !matches!(base_lang, "en" | "he" | "el") {
@@ -421,8 +481,14 @@ fn speak_text(
 }
 
 #[tauri::command]
-fn stop_speech(tts_state: tauri::State<'_, Mutex<Tts>>) -> Result<(), String> {
-    let mut tts = tts_state.lock().map_err(|_| "Failed to lock TTS state")?;
+fn stop_speech(tts_state: tauri::State<'_, TtsState>) -> Result<(), String> {
+    let mut tts_guard = tts_state
+        .engine
+        .lock()
+        .map_err(|_| "Failed to lock TTS state")?;
+    let tts = tts_guard
+        .as_mut()
+        .ok_or_else(|| "TTS_UNAVAILABLE".to_string())?;
     tts.stop()
         .map_err(|e| format!("Failed to stop speech: {}", e))?;
     Ok(())
@@ -431,47 +497,61 @@ fn stop_speech(tts_state: tauri::State<'_, Mutex<Tts>>) -> Result<(), String> {
 #[tauri::command]
 async fn transcribe_audio(
     audio_samples: Vec<f32>,
-    model_state: tauri::State<'_, WhisperModelState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    let ctx_guard = model_state
-        .context
+    let whisper_status = state
+        .status
         .lock()
-        .map_err(|_| "Failed to lock Whisper context")?;
-    let ctx = ctx_guard.as_ref().ok_or_else(|| {
-        model_state.initialization_error.clone().unwrap_or_else(|| {
-            "Whisper model is not initialized. Please ensure ggml-base.bin is in resources."
-                .to_string()
-        })
-    })?;
-
-    let mut state = ctx
-        .create_state()
-        .map_err(|e| format!("Failed to create Whisper state: {:?}", e))?;
-
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 0 });
-    params.set_language(Some("auto"));
-    params.set_n_threads(4);
-    params.set_translate(false);
-    params.set_print_special(false);
-    params.set_print_progress(false);
-    params.set_print_realtime(false);
-    params.set_print_timestamps(false);
-
-    state
-        .full(params, &audio_samples[..])
-        .map_err(|e| format!("Whisper execution failed: {:?}", e))?;
-
-    let mut result = String::new();
-    let num_segments = state
-        .full_n_segments()
-        .map_err(|e| format!("Failed to get segment count: {:?}", e))?;
-    for i in 0..num_segments {
-        if let Ok(text) = state.full_get_segment_text(i) {
-            result.push_str(&text);
-        }
+        .map_err(|_| "Failed to lock backend status".to_string())?
+        .whisper
+        .clone();
+    if whisper_status != "ready" {
+        let error = state
+            .whisper_error
+            .lock()
+            .map_err(|_| "Failed to lock Whisper error state".to_string())?
+            .clone();
+        return Err(error.unwrap_or_else(|| "WHISPER_NOT_READY".to_string()));
     }
 
-    Ok(result.trim().to_string())
+    let context = Arc::clone(&state.whisper_context);
+    tauri::async_runtime::spawn_blocking(move || {
+        let context_guard = context
+            .lock()
+            .map_err(|_| "Failed to lock Whisper context".to_string())?;
+        let context = context_guard
+            .as_ref()
+            .ok_or_else(|| "WHISPER_NOT_READY".to_string())?;
+        let mut whisper_state = context
+            .create_state()
+            .map_err(|error| format!("Failed to create Whisper state: {error:?}"))?;
+
+        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 0 });
+        params.set_language(Some("auto"));
+        params.set_n_threads(4);
+        params.set_translate(false);
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+
+        whisper_state
+            .full(params, &audio_samples)
+            .map_err(|error| format!("Whisper execution failed: {error:?}"))?;
+
+        let mut result = String::new();
+        let segment_count = whisper_state
+            .full_n_segments()
+            .map_err(|error| format!("Failed to get segment count: {error:?}"))?;
+        for index in 0..segment_count {
+            if let Ok(text) = whisper_state.full_get_segment_text(index) {
+                result.push_str(&text);
+            }
+        }
+        Ok(result.trim().to_string())
+    })
+    .await
+    .map_err(|error| format!("Whisper worker failed: {error}"))?
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -490,73 +570,18 @@ pub fn run() {
                 }
             }
 
-            match prepare_database(app) {
-                Ok(database_path) => {
-                    app.manage(DatabaseState {
-                        path: database_path,
-                    });
-                    if let Ok(mut home) = app.path().home_dir() {
-                        home.push("rhelo_boot_error.log");
-                        let _ = std::fs::remove_file(home);
-                    }
-                }
-                Err(err) => {
-                    eprintln!("CRITICAL BOOT ERROR: {:?}", err);
-                    if let Ok(mut home) = app.path().home_dir() {
-                        home.push("rhelo_boot_error.log");
-                        let log_content = format!("Boot Error: {err}\n");
-                        let _ = std::fs::write(home, log_content);
-                    }
-                }
-            }
-
-            // 1. Initialize native TTS and manage it in Tauri State
-            match Tts::default() {
-                Ok(tts_instance) => {
-                    app.manage(Mutex::new(tts_instance));
-                }
-                Err(err) => {
-                    eprintln!("BOOT DIAGNOSTIC: failed to initialize TTS: {err:?}");
-                }
-            }
-
-            // 2. Resolve and load Whisper model context
-            let model_path = app
-                .path()
-                .resolve("ggml-base.bin", tauri::path::BaseDirectory::Resource);
-            let (whisper_ctx, initialization_error) = match model_path {
-                Ok(path) if path.exists() => match WhisperContext::new_with_params(
-                    &path.to_string_lossy(),
-                    WhisperContextParameters::default(),
-                ) {
-                    Ok(context) => (Some(context), None),
-                    Err(error) => (
-                        None,
-                        Some(format!(
-                            "Failed to load Whisper model at {:?}: {:?}",
-                            path, error
-                        )),
-                    ),
-                },
-                Ok(path) => (
-                    None,
-                    Some(format!(
-                        "Whisper model resource was not found at {:?}",
-                        path
-                    )),
-                ),
-                Err(error) => (
-                    None,
-                    Some(format!(
-                        "Failed to resolve Whisper model resource: {}",
-                        error
-                    )),
-                ),
-            };
-
-            app.manage(WhisperModelState {
-                context: Mutex::new(whisper_ctx),
-                initialization_error,
+            app.manage(AppState {
+                status: Mutex::new(BackendStatus {
+                    database: "initializing".to_string(),
+                    whisper: "loading".to_string(),
+                    tts: "initializing".to_string(),
+                }),
+                database_path: Mutex::new(None),
+                whisper_context: Arc::new(Mutex::new(None)),
+                whisper_error: Mutex::new(None),
+            });
+            app.manage(TtsState {
+                engine: Mutex::new(None),
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -568,9 +593,104 @@ pub fn run() {
                 }
             }
 
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                match prepare_database(&app_handle) {
+                    Ok(database_path) => {
+                        let state = app_handle.state::<AppState>();
+                        if let Ok(mut path) = state.database_path.lock() {
+                            *path = Some(database_path);
+                            let _ = update_backend_status(&app_handle, |status| {
+                                status.database = "ready".to_string();
+                            });
+                        } else {
+                            eprintln!("CRITICAL BOOT ERROR: failed to lock database path");
+                            let _ = update_backend_status(&app_handle, |status| {
+                                status.database = "failed".to_string();
+                            });
+                        };
+                    }
+                    Err(error) => {
+                        eprintln!("CRITICAL BOOT ERROR: {error}");
+                        let _ = update_backend_status(&app_handle, |status| {
+                            status.database = "failed".to_string();
+                        });
+                    }
+                }
+
+                match Tts::default() {
+                    Ok(engine) => {
+                        let tts_state = app_handle.state::<TtsState>();
+                        if let Ok(mut current) = tts_state.engine.lock() {
+                            *current = Some(engine);
+                            let _ = update_backend_status(&app_handle, |status| {
+                                status.tts = "ready".to_string();
+                            });
+                        } else {
+                            eprintln!("BOOT DIAGNOSTIC: failed to lock TTS state");
+                            let _ = update_backend_status(&app_handle, |status| {
+                                status.tts = "unavailable".to_string();
+                            });
+                        };
+                    }
+                    Err(error) => {
+                        eprintln!("BOOT DIAGNOSTIC: failed to initialize TTS: {error:?}");
+                        let _ = update_backend_status(&app_handle, |status| {
+                            status.tts = "unavailable".to_string();
+                        });
+                    }
+                }
+
+                let model_result = app_handle
+                    .path()
+                    .resolve("ggml-base.bin", tauri::path::BaseDirectory::Resource)
+                    .map_err(|error| format!("Failed to resolve Whisper model resource: {error}"))
+                    .and_then(|path| {
+                        if !path.exists() {
+                            return Err(format!(
+                                "Whisper model resource was not found at {path:?}"
+                            ));
+                        }
+                        WhisperContext::new_with_params(
+                            &path.to_string_lossy(),
+                            WhisperContextParameters::default(),
+                        )
+                        .map_err(|error| {
+                            format!("Failed to load Whisper model at {path:?}: {error:?}")
+                        })
+                    });
+
+                let state = app_handle.state::<AppState>();
+                match model_result {
+                    Ok(context) => {
+                        if let Ok(mut current) = state.whisper_context.lock() {
+                            *current = Some(context);
+                            let _ = update_backend_status(&app_handle, |status| {
+                                status.whisper = "ready".to_string();
+                            });
+                        } else {
+                            eprintln!("BOOT DIAGNOSTIC: failed to lock Whisper context");
+                            let _ = update_backend_status(&app_handle, |status| {
+                                status.whisper = "failed".to_string();
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("BOOT DIAGNOSTIC: {error}");
+                        if let Ok(mut current_error) = state.whisper_error.lock() {
+                            *current_error = Some(error);
+                        }
+                        let _ = update_backend_status(&app_handle, |status| {
+                            status.whisper = "failed".to_string();
+                        });
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_backend_status,
             fetch_chapter,
             research::search_scripture,
             research::lookup_lexicon,

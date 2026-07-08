@@ -617,6 +617,19 @@ export default function ReadingDesk(props: ReadingDeskProps) {
     window.dispatchEvent(dragEvent);
   };
 
+  const activateTouchDrag = (verseId: string, verse: Verse) => {
+    const translations = activeTranslations.map((translation) => {
+      const text = (verse[translation.key as keyof Verse] as string) || "";
+      return {
+        label: translation.key === "text_en" ? activeEnglishLabel : translation.label,
+        text,
+      };
+    });
+    window.dispatchEvent(new CustomEvent("rhelo-drag-start", {
+      detail: { verseId, payload: { verseId, translations } },
+    }));
+  };
+
   const handleDragEnd = () => {
     const dragEndEvent = new CustomEvent("rhelo-drag-end");
     window.dispatchEvent(dragEndEvent);
@@ -636,9 +649,28 @@ export default function ReadingDesk(props: ReadingDeskProps) {
   const [verseMenu, setVerseMenu] = useState<VerseMenuInfo | null>(null);
   const [copyToast, setCopyToast] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTapRef = useRef(0);
+  const pointerStartRef = useRef({ x: 0, y: 0 });
+  const longPressTriggeredRef = useRef(false);
 
   const definitionCache = useRef<Record<string, any>>({});
   const loadChapterRef = useRef<AbortController | null>(null);
+
+  const handleVerseClick = async (verseId: string) => {
+    setLoadingDetail(true);
+    if (props.setSelectedVerseId) props.setSelectedVerseId(verseId);
+    try {
+      const data = await fetchVerseDetails(verseId);
+      setSelectedVerse(data);
+      setStudyInitialTab("verse");
+    } catch (error) {
+      console.error("[ReadingDesk] Verse detail IPC failed", error);
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
 
   useEffect(() => {
     loadChapterRef.current?.abort();
@@ -655,24 +687,26 @@ export default function ReadingDesk(props: ReadingDeskProps) {
       }
     });
 
-    fetchChapter(book, chapter)
-      .then((data) => {
+    const loadChapter = async () => {
+      try {
+        const data = await fetchChapter(book, chapter);
         if (!cancelled) {
           setFetchState({ status: "success", verses: data.verses || [] });
-          // If a specific verse needs to be highlighted/selected
           if (props.selectedVerseId) {
-            handleVerseClick(props.selectedVerseId);
+            await handleVerseClick(props.selectedVerseId);
           }
         }
-      })
-      .catch(() => {
+      } catch (error) {
+        console.error(`[ReadingDesk] Chapter IPC failed for ${book} ${chapter}`, error);
         if (!cancelled) {
           setFetchState({
             status: "error",
             message: `Rhelo could not finish preparing ${getBookName(book)} ${chapter}. Please retry.`,
           });
         }
-      });
+      }
+    };
+    void loadChapter();
 
     return () => {
       cancelled = true;
@@ -688,20 +722,6 @@ export default function ReadingDesk(props: ReadingDeskProps) {
 
   const loading = fetchState.status === "loading";
   const error = fetchState.status === "error" ? fetchState.message : null;
-
-  const handleVerseClick = async (verseId: string) => {
-    setLoadingDetail(true);
-    if (props.setSelectedVerseId) props.setSelectedVerseId(verseId);
-    try {
-      const data = await fetchVerseDetails(verseId);
-      setSelectedVerse(data);
-      setStudyInitialTab("verse");
-    } catch {
-      // ignore
-    } finally {
-      setLoadingDetail(false);
-    }
-  };
 
   const navigateChapter = (direction: number) => {
     const bookIdx = BIBLE_BOOKS.findIndex((b) => b.code === book);
@@ -876,6 +896,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
             return (
               <span
                 key={idx}
+                onPointerDown={(event) => event.stopPropagation()}
                 onMouseEnter={(e) => {
                   handleOriginalWordMouseEnter(e, m.word, m.lemma, m.pos, m.parse);
                   if (cleanLemma || cleanStrongs) {
@@ -886,7 +907,8 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                   handleOriginalWordMouseLeave();
                   setHoveredAlignmentId(null);
                 }}
-                onClick={() => {
+                onClick={(event) => {
+                  event.stopPropagation();
                   handleVerseClick(v.id);
                   handleOriginalWordClick(m.word, m.lemma);
                 }}
@@ -921,9 +943,11 @@ export default function ReadingDesk(props: ReadingDeskProps) {
             return (
               <span
                 key={idx}
+                onPointerDown={(event) => event.stopPropagation()}
                 onMouseEnter={(e) => handleOriginalWordMouseEnter(e, cleanWord)}
                 onMouseLeave={handleOriginalWordMouseLeave}
-                onClick={() => {
+                onClick={(event) => {
+                  event.stopPropagation();
                   handleVerseClick(v.id);
                   handleOriginalWordClick(cleanWord);
                 }}
@@ -980,8 +1004,14 @@ export default function ReadingDesk(props: ReadingDeskProps) {
             <span
               key={idx}
               data-alignment-id={cleanId}
+              onPointerDown={(event) => event.stopPropagation()}
               onMouseEnter={() => setHoveredAlignmentId(cleanId)}
               onMouseLeave={() => setHoveredAlignmentId(null)}
+              onClick={(event) => {
+                event.stopPropagation();
+                setHoveredAlignmentId((current) => current === cleanId ? null : cleanId);
+                void handleVerseClick(verseId);
+              }}
               className={`inline-block px-0.5 transition-all duration-100 cursor-help ${isHighlighted
                   ? "bg-blue-50/50 outline outline-1 outline-blue-200 rounded-sm text-blue-700 font-semibold"
                   : "text-inherit"
@@ -1015,6 +1045,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
           return (
             <span
               key={idx}
+              onPointerDown={(event) => event.stopPropagation()}
               onMouseEnter={() => {
                 let matchedWord: string | null = null;
                 if (v.morphology && v.morphology.length > 0) {
@@ -1042,6 +1073,10 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                 });
               }}
               onMouseLeave={() => setHoveredEnglishWord(null)}
+              onClick={(event) => {
+                event.stopPropagation();
+                void handleVerseClick(v.id);
+              }}
               className="transition-all duration-150 rounded px-0.5 cursor-help"
               style={{
                 background: (isHovered || isHighlightedByOriginal) ? "rgba(37, 99, 235, 0.1)" : "transparent",
@@ -1068,6 +1103,68 @@ export default function ReadingDesk(props: ReadingDeskProps) {
     });
   };
 
+  const openVerseMenu = (v: Verse, x: number, y: number) => {
+    setVerseMenu({
+      verseId: v.id,
+      verseText: v.text_en,
+      x: Math.min(x, window.innerWidth - 224),
+      y: Math.min(y, window.innerHeight - 190),
+    });
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleVersePointerDown = (event: React.PointerEvent, verse: Verse) => {
+    pointerStartRef.current = { x: event.clientX, y: event.clientY };
+    longPressTriggeredRef.current = false;
+    cancelLongPress();
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      activateTouchDrag(verse.id, verse);
+    }, 800);
+  };
+
+  const handleVersePointerMove = (event: React.PointerEvent) => {
+    const distance = Math.hypot(
+      event.clientX - pointerStartRef.current.x,
+      event.clientY - pointerStartRef.current.y,
+    );
+    if (distance > 10) cancelLongPress();
+  };
+
+  const handleVersePointerUp = (event: React.PointerEvent, verse: Verse) => {
+    event.preventDefault();
+    event.stopPropagation();
+    cancelLongPress();
+    if (longPressTriggeredRef.current) {
+      window.setTimeout(handleDragEnd, 450);
+      return;
+    }
+
+    const now = event.timeStamp;
+    if (now - lastTapRef.current < 320) {
+      lastTapRef.current = 0;
+      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+      openVerseMenu(verse, event.clientX, event.clientY);
+      return;
+    }
+
+    lastTapRef.current = now;
+    singleTapTimerRef.current = setTimeout(() => {
+      void handleVerseClick(verse.id);
+    }, 320);
+  };
+
+  useEffect(() => () => {
+    cancelLongPress();
+    if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+  }, []);
+
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
     setCopyToast(true);
@@ -1093,7 +1190,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
   return (
     <div className="flex flex-col h-full overflow-hidden relative bg-slate-50">
       <div
-        className="h-16 flex items-center justify-between px-5 border-b border-slate-200 bg-white shrink-0 shadow-sm"
+        className="order-2 flex min-h-16 shrink-0 items-center justify-start gap-3 overflow-x-auto border-t border-slate-200 bg-white px-3 py-2 shadow-[0_-8px_30px_rgba(15,23,42,0.06)] md:px-5"
       >
         <div className="flex items-center gap-3">
           <button
@@ -1177,7 +1274,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     exit={{ opacity: 0, y: 8, scale: 0.96 }}
                     transition={{ duration: 0.15, ease: "easeOut" }}
-                    className="absolute left-0 mt-2 min-w-[200px] rounded-2xl border border-slate-200/80 bg-white/95 backdrop-blur-md shadow-2xl p-2 z-50 flex flex-col gap-0.5"
+                    className="absolute bottom-full left-0 mb-3 min-w-[220px] rounded-2xl border border-slate-200/80 bg-white/95 backdrop-blur-md shadow-2xl p-2 z-50 flex flex-col gap-0.5"
                   >
                     {enabledTranslations.map((t) => (
                       <button
@@ -1204,7 +1301,33 @@ export default function ReadingDesk(props: ReadingDeskProps) {
         </div>
 
         {/* Text Sizer */}
-        <div className="flex items-center gap-4 mr-4">
+        <div className="flex items-center gap-2">
+          {speakableTranslations.length > 0 && (
+            <div className="flex items-center gap-2 rounded-xl border border-slate-200/60 bg-slate-50 p-1.5">
+              <button
+                onClick={handlePlayChapter}
+                className={`flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-semibold text-white shadow-xs transition-all ${isPlayingChapter ? "bg-red-500 hover:bg-red-600" : "bg-blue-600 hover:bg-blue-700"}`}
+              >
+                {isPlayingChapter ? <Pause size={14} /> : <Play size={14} />}
+                <span>{isPlayingChapter ? "Stop" : "Play chapter"}</span>
+              </button>
+              <select
+                value={chapterPlayLanguage}
+                onChange={(event) => {
+                  if (isPlayingChapter) handleStopChapter();
+                  setChapterPlayLanguage(event.target.value);
+                }}
+                aria-label="Playback language"
+                className="border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+              >
+                {speakableTranslations.map((translation) => (
+                  <option key={translation.key} value={translation.key}>
+                    {translationLabel(translation)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           {/* Font Sizer */}
           <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
             <button
@@ -1229,9 +1352,9 @@ export default function ReadingDesk(props: ReadingDeskProps) {
       </div>
 
       {/* Reading Content */}
-      <div className="flex flex-1 overflow-hidden bg-slate-50">
+      <div className="order-1 flex flex-1 overflow-hidden bg-slate-50 portrait:flex-col landscape:flex-row">
         {/* Main Verses Panel */}
-        <div className="flex-1 overflow-y-auto p-8 bg-white border border-slate-200 rounded-2xl shadow-sm m-4 relative" onClick={() => setVerseMenu(null)}>
+        <div className="relative m-2 min-h-0 flex-1 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:m-4 md:p-8 portrait:w-[calc(100%-1rem)]" onClick={() => setVerseMenu(null)}>
           {loading && (
             <div className="flex items-center justify-center h-full">
               <Loader2 size={32} className="animate-spin" style={{ color: "var(--primary)" }} />
@@ -1262,63 +1385,32 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                 {getBookName(book)} {chapter}
               </h2>
 
-              {/* Play Chapter Control Bar */}
-              {speakableTranslations.length > 0 && <div className="flex items-center gap-3.5 mb-6 p-2 bg-slate-50 border border-slate-200/60 rounded-xl max-w-max select-none">
-                <button
-                  onClick={handlePlayChapter}
-                  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold transition-all shadow-xs cursor-pointer ${isPlayingChapter
-                    ? "bg-red-500 hover:bg-red-600 text-white"
-                    : "bg-blue-600 hover:bg-blue-700 text-white"
-                    }`}
-                >
-                  {isPlayingChapter ? (
-                    <>
-                      <Pause size={14} /> Stop Chapter
-                    </>
-                  ) : (
-                    <>
-                      <Play size={14} /> Play Chapter
-                    </>
-                  )}
-                </button>
-                <div className="flex items-center gap-1.5 pr-2">
-                  <span className="text-xs text-slate-555 font-semibold font-sans">Language:</span>
-                  <select
-                    value={chapterPlayLanguage}
-                    onChange={(e) => {
-                      if (isPlayingChapter) {
-                        handleStopChapter();
-                      }
-                      setChapterPlayLanguage(e.target.value);
-                    }}
-                    className="text-xs border border-slate-200 bg-white rounded-md px-2.5 py-1.5 outline-none text-slate-800 font-sans cursor-pointer hover:border-slate-350 transition-colors"
-                  >
-                    {speakableTranslations.map((t) => (
-                      <option key={t.key} value={t.key}>
-                        {translationLabel(t)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>}
-
               {verses.map((v) => {
                 const isSelected = selectedVerse?.verse?.id === v.id;
                 return (
                   <motion.div
                     key={v.id}
                     layout
-                    draggable
+                    role="button"
+                    tabIndex={0}
+                    draggable={false}
                     onDragStart={(e) => handleDragStart(e as any, v.id, v)}
                     onDragEnd={handleDragEnd}
-                    className="group rounded-lg p-3 transition-all duration-150 cursor-grab active:cursor-grabbing"
+                    onPointerDown={(event) => handleVersePointerDown(event, v)}
+                    onPointerMove={handleVersePointerMove}
+                    onPointerUp={(event) => handleVersePointerUp(event, v)}
+                    onPointerCancel={cancelLongPress}
+                    onClick={(event) => event.stopPropagation()}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") void handleVerseClick(v.id);
+                    }}
+                    className="group touch-pan-y rounded-lg p-3 transition-all duration-150 select-none"
                     style={{
                       background: isSelected ? "rgba(52, 211, 153, 0.05)" : "transparent",
                     }}
                     whileHover={{
                       backgroundColor: "rgba(52, 211, 153, 0.02)",
                     }}
-                    onClick={() => handleVerseClick(v.id)}
                   >
                     <div
                       className="grid gap-5 divide-x divide-slate-200"
@@ -1330,20 +1422,21 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                         <div key={t.key} className={`flex items-start justify-between group/col ${idx > 0 ? "pl-5" : ""} ${speakingKey === `${v.id}-${t.key}` ? "ring-2 ring-blue-500/20 rounded-lg bg-blue-50/10 p-1 -m-1" : ""}`}>
                           <div className="flex items-start">
                             <div className="flex items-center mr-2 mt-0.5 shrink-0 gap-1 select-none">
-                              {/* Small Play Button, visible on hover */}
+                              {/* Small Play Button */}
                               {supportsTts(t.key) && <button
+                                onPointerDown={(event) => event.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handlePlayChapterFromVerse(v.id, t.key);
                                 }}
-                                className="text-blue-600 hover:text-blue-800 p-0.5 rounded hover:bg-blue-50 cursor-pointer transition-opacity opacity-0 group-hover/col:opacity-100"
+                                className="flex h-8 w-8 items-center justify-center rounded-lg text-blue-600 transition-colors hover:bg-blue-50 md:h-7 md:w-7"
                                 title="Play chapter from this verse"
-                                style={{ width: "16px", height: "16px", display: "flex", alignItems: "center", justifyContent: "center" }}
                               >
                                 <Play size={10} fill="currentColor" />
                               </button>}
 
                               <button
+                                onPointerDown={(event) => event.stopPropagation()}
                                 onClick={(e) => handleVerseNumberClick(e, v)}
                                 className="text-xs font-bold hover:text-blue-600 cursor-context-menu"
                                 style={{ color: "var(--primary)" }}
@@ -1363,6 +1456,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                           </div>
                           {supportsTts(t.key) && ((v as any)[t.key] || t.key === "text_en" || t.key === "text_original") && (
                             <button
+                              onPointerDown={(event) => event.stopPropagation()}
                               disabled={speakingKey !== null}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -1381,7 +1475,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                                 ? "text-blue-600 bg-blue-50 opacity-100! cursor-not-allowed"
                                 : speakingKey !== null
                                   ? "text-slate-200 opacity-20 cursor-not-allowed"
-                                  : "text-slate-400 hover:text-slate-700 cursor-pointer opacity-50 group-hover/col:opacity-100"
+                                  : "text-slate-400 hover:text-slate-700 cursor-pointer opacity-80"
                                 }`}
                               title="Listen to translation"
                             >
@@ -1393,7 +1487,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                     </div>
 
                     {/* Verse Metadata Badges */}
-                    <div className="flex items-center gap-3 mt-2.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <div className="mt-2.5 flex flex-wrap items-center gap-3 opacity-100 transition-opacity md:opacity-60">
                       {v.cross_references_count > 0 && (
                         <span className="flex items-center gap-1 text-[10px] uppercase font-bold" style={{ color: "var(--secondary)" }}>
                           <Link2 size={10} /> {v.cross_references_count} cross-references
@@ -1425,7 +1519,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
               animate={{ x: 0, opacity: 1 }}
               exit={{ x: "100%", opacity: 0 }}
               transition={{ type: "spring", stiffness: 260, damping: 26 }}
-              className="w-[450px] border border-slate-200 overflow-hidden flex flex-col shrink-0 bg-white shadow-md my-4 mr-4 rounded-2xl animate-none"
+              className="my-4 mr-4 flex w-[42vw] min-w-[320px] max-w-[450px] shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-md animate-none portrait:mx-2 portrait:mb-2 portrait:mt-0 portrait:h-[42%] portrait:w-[calc(100%-1rem)] portrait:min-w-0 portrait:max-w-none"
             >
               <div className="flex border-b border-slate-200 text-sm font-semibold bg-slate-50 justify-between items-center shrink-0 pr-4">
                 <span className="pl-6 py-4 text-xs font-bold text-slate-500 uppercase tracking-wider font-sans">Exegesis Study</span>

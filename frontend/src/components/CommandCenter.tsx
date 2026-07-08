@@ -143,6 +143,16 @@ export default function CommandCenter({
   };
 
   return (
+    <>
+      <button
+        type="button"
+        onClick={() => setIsOpen(true)}
+        aria-label="Open command center"
+        className="fixed right-4 top-[calc(1rem+env(safe-area-inset-top))] z-40 flex min-h-11 items-center gap-2 rounded-full border border-slate-200 bg-white/95 px-3.5 text-sm font-bold text-slate-700 shadow-lg shadow-slate-200/60 backdrop-blur-xl transition-transform active:scale-95"
+      >
+        <Command size={18} className="text-blue-600" />
+        <span className="hidden sm:inline">Quick find</span>
+      </button>
     <AnimatePresence>
       {isOpen && (
         <div className="fixed inset-0 z-50 flex items-start justify-center pt-24 px-4">
@@ -333,5 +343,6 @@ export default function CommandCenter({
         </div>
       )}
     </AnimatePresence>
+    </>
   );
 }

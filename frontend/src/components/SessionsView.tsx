@@ -16,7 +16,6 @@ import {
   Check, 
   Loader2,
   Calendar,
-  AlertCircle,
   Undo2,
   Redo2,
   Bold,
@@ -40,7 +39,6 @@ import {
   generateSessionPDF 
 } from "@/lib/api";
 import { readVerseDragPayload, renderVerseDropHtml } from "@/lib/verseDrop";
-import PdfViewer from "./PdfViewer";
 
 interface Session {
   session_id: string;
@@ -84,14 +82,6 @@ export default function SessionsView() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [exportUrl, setExportUrl] = useState<string | null>(null);
-  const [pdfViewer, setPdfViewer] = useState<{ url: string; filename: string } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (exportUrl) URL.revokeObjectURL(exportUrl);
-    };
-  }, [exportUrl]);
   const [titleInput, setTitleInput] = useState("");
   const titleInputRef = useRef(titleInput);
   const selectedSessionRef = useRef<Session | null>(null);
@@ -130,19 +120,26 @@ export default function SessionsView() {
     },
   });
 
-  const loadSessions = async () => {
+  const loadSessions = async (preferredSessionId?: string) => {
     Promise.resolve().then(() => {
       setLoading(true);
     });
     try {
       const data = await fetchSessions();
       const sList = data.sessions || [];
+      const pendingSessionId = preferredSessionId
+        || window.sessionStorage.getItem("rhelo-pending-session-id")
+        || undefined;
       setSessions(sList);
       setSelectedSession((current) => {
         if (sList.length === 0) return null;
+        if (pendingSessionId) {
+          return sList.find((session: Session) => session.session_id === pendingSessionId) || sList[0];
+        }
         if (!current) return sList[0];
         return sList.find((session: Session) => session.session_id === current.session_id) || sList[0];
       });
+      if (pendingSessionId) window.sessionStorage.removeItem("rhelo-pending-session-id");
     } catch (err) {
       console.error(err);
     } finally {
@@ -160,8 +157,9 @@ export default function SessionsView() {
 
   // Refresh the active editor when another workflow updates a session (for example, STT).
   useEffect(() => {
-    const handleSessionUpdated = () => {
-      void loadSessions();
+    const handleSessionUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ sessionId?: string }>).detail;
+      void loadSessions(detail?.sessionId);
     };
 
     window.addEventListener("rhelo-session-updated", handleSessionUpdated);
@@ -327,9 +325,29 @@ export default function SessionsView() {
         bytes.byteOffset,
         bytes.byteOffset + bytes.byteLength,
       ) as ArrayBuffer;
-      const objectUrl = URL.createObjectURL(new Blob([pdfBuffer], { type: "application/pdf" }));
-      setExportUrl(objectUrl);
-      setPdfViewer({ url: objectUrl, filename: `${titleInput || "session"}.pdf` });
+      const blob = new Blob([pdfBuffer], { type: "application/pdf" });
+      const filename = `${titleInput.trim() || "session"}.pdf`;
+
+      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+        const [{ save }, { writeFile }] = await Promise.all([
+          import("@tauri-apps/plugin-dialog"),
+          import("@tauri-apps/plugin-fs"),
+        ]);
+        const path = await save({
+          defaultPath: filename,
+          filters: [{ name: "PDF Document", extensions: ["pdf"] }],
+        });
+        if (path) await writeFile(path, new Uint8Array(pdfBuffer));
+      } else {
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      }
     } catch (err) {
       console.error(err);
     } finally {
@@ -742,21 +760,6 @@ export default function SessionsView() {
               <EditorContent editor={editor} className="h-full" />
             </div>
 
-            {exportUrl && (
-              <div className="px-6 py-2 border-t border-slate-100 bg-blue-50/50 flex items-center justify-between text-xs text-blue-700 font-sans">
-                <div className="flex items-center gap-1.5">
-                  <AlertCircle size={13} />
-                  <span>PDF Document Compiled Successfully! If download didn&apos;t trigger, click right button to open.</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPdfViewer({ url: exportUrl, filename: `${titleInput || "session"}.pdf` })}
-                  className="font-bold underline hover:text-blue-900"
-                >
-                  Open PDF
-                </button>
-              </div>
-            )}
           </>
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center text-slate-400 font-sans gap-3">
@@ -766,13 +769,6 @@ export default function SessionsView() {
           </div>
         )}
       </div>
-      {pdfViewer && (
-        <PdfViewer
-          url={pdfViewer.url}
-          filename={pdfViewer.filename}
-          onClose={() => setPdfViewer(null)}
-        />
-      )}
     </div>
   );
 }

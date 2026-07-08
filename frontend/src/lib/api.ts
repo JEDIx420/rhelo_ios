@@ -10,6 +10,16 @@ const invokeDesktop = async <T>(command: string, args: Record<string, unknown> =
   }
 };
 
+export interface BackendStatus {
+  database: "initializing" | "ready" | "failed";
+  whisper: "loading" | "ready" | "failed";
+  tts: "initializing" | "ready" | "unavailable";
+}
+
+export async function getBackendStatus(): Promise<BackendStatus> {
+  return invokeDesktop<BackendStatus>("get_backend_status");
+}
+
 export interface MorphologyWord {
   word: string;
   lemma?: string;

@@ -1,4 +1,4 @@
-use crate::{normalize_english_translation, open_database, DatabaseState};
+use crate::{database_path, normalize_english_translation, open_database, AppState};
 use regex::{Regex, RegexBuilder};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
@@ -57,7 +57,7 @@ pub(crate) fn search_scripture(
     page: Option<usize>,
     limit: Option<usize>,
     translation_code: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<ScriptureSearchResponse, String> {
     let query = query.trim();
     if query.is_empty() {
@@ -67,7 +67,7 @@ pub(crate) fn search_scripture(
     let translation_code = normalize_english_translation(translation_code.as_deref());
     let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut statement = connection
         .prepare(
             "SELECT id, book, chapter, verse, text, rank
@@ -316,7 +316,7 @@ fn find_matching_strongs(
 pub(crate) fn lookup_lexicon(
     word_id: String,
     translation_code: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<LexiconLookupResponse, String> {
     let word = word_id.trim();
     if word.is_empty() {
@@ -324,7 +324,7 @@ pub(crate) fn lookup_lexicon(
     }
 
     let translation_code = normalize_english_translation(translation_code.as_deref());
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut exact_statement = connection
         .prepare(
             "SELECT strongs_id, lemma, definition
@@ -628,10 +628,10 @@ fn fetch_biography(
 pub(crate) fn fetch_research_meta(
     category: String,
     value: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<ResearchMetaResponse, String> {
     let category = category.trim().to_ascii_lowercase();
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
 
     match category.as_str() {
         "topics" => {
@@ -777,14 +777,14 @@ pub(crate) struct VerseDetailsResponse {
 pub(crate) fn fetch_verse_details(
     verse_id: String,
     translation_code: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<VerseDetailsResponse, String> {
     let verse_id = verse_id.trim().to_ascii_uppercase();
     if verse_id.is_empty() {
         return Err("A verse identifier is required.".to_string());
     }
     let translation_code = normalize_english_translation(translation_code.as_deref());
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut verse = connection
         .query_row(
             "SELECT v.id, v.book, v.chapter, v.verse,
@@ -962,14 +962,14 @@ pub(crate) fn fetch_chapter_map(
     book: String,
     chapter: i64,
     translation_code: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<ChapterMapResponse, String> {
     let book = book.trim().to_ascii_uppercase();
     if book.is_empty() || chapter < 1 {
         return Err("A valid book and chapter are required for the chapter map.".to_string());
     }
     let translation_code = normalize_english_translation(translation_code.as_deref());
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut statement = connection
         .prepare(
             "SELECT DISTINCT gp.name, gp.latitude, gp.longitude, gp.type, vg.verse_id
@@ -1148,9 +1148,9 @@ pub(crate) struct GeographyRoutesResponse {
 
 #[tauri::command]
 pub(crate) fn fetch_geography_routes(
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<GeographyRoutesResponse, String> {
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut statement = connection
         .prepare("SELECT route_id, title, description FROM geography_routes ORDER BY route_id")
         .map_err(|error| format!("Failed to prepare geography routes: {error}"))?;
@@ -1188,14 +1188,14 @@ pub(crate) struct RoutePointsResponse {
 pub(crate) fn fetch_route_points(
     route_id: String,
     translation_code: Option<String>,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<RoutePointsResponse, String> {
     let route_id = route_id.trim().to_ascii_lowercase();
     if route_id.is_empty() {
         return Err("A geography route identifier is required.".to_string());
     }
     let translation_code = normalize_english_translation(translation_code.as_deref());
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let mut statement = connection
         .prepare(
             "SELECT rp.sequence_order, rp.latitude, rp.longitude, rp.place_name,
@@ -1242,8 +1242,8 @@ pub(crate) struct StatsResponse {
 }
 
 #[tauri::command]
-pub(crate) fn fetch_stats(state: tauri::State<'_, DatabaseState>) -> Result<StatsResponse, String> {
-    let connection = open_database(&state.path)?;
+pub(crate) fn fetch_stats(state: tauri::State<'_, AppState>) -> Result<StatsResponse, String> {
+    let connection = open_database(&database_path(&state)?)?;
     let count = |table: &str| -> Result<i64, String> {
         connection
             .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
@@ -1280,9 +1280,9 @@ pub(crate) struct SessionSearchResponse {
 #[tauri::command]
 pub(crate) fn search_sessions(
     query: String,
-    state: tauri::State<'_, DatabaseState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<SessionSearchResponse, String> {
-    let connection = open_database(&state.path)?;
+    let connection = open_database(&database_path(&state)?)?;
     let query = query.trim();
     let (sql, match_query) = if query.is_empty() {
         (
