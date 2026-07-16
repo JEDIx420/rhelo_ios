@@ -26,7 +26,7 @@ export default function AppViewRouter(props: AppViewRouterProps) {
     case "search":
       return <SearchView onNavigate={props.onNavigate} onViewChange={props.setActiveView} />;
     case "dictionary":
-      return <DictionaryView />;
+      return <DictionaryView onNavigate={props.onNavigate} onViewChange={props.setActiveView} />;
     case "map":
       return <MapView book={props.book} chapter={props.chapter} onNavigate={props.onNavigate} />;
     case "timeline":

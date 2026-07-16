@@ -114,7 +114,9 @@ export interface LexiconEntry extends Record<string, string> {
 }
 
 export interface DictionaryEntry extends Record<string, string> {
+  slug: string;
   name: string;
+  source: string;
   definition_text: string;
 }
 
@@ -137,6 +139,56 @@ interface NativeLexiconResponse {
 export async function searchLexicon(query: string): Promise<Pick<NativeLexiconResponse, "lexicon" | "dictionary">> {
   return invokeDesktop<NativeLexiconResponse>("lookup_lexicon", {
     wordId: query,
+    translationCode: getStoredEnglishTranslation(),
+  });
+}
+
+export interface DictionaryReference {
+  id: string;
+  book: string;
+  chapter: number;
+  verse: number;
+  text_en: string;
+}
+
+export type DictionarySelectionContext =
+  | {
+      kind: "strong";
+      contextId: number;
+      selectedResultId: string;
+      strongNumber: string;
+      language: "he" | "el";
+      lemma: string;
+      definition: string;
+      source: string;
+    }
+  | {
+      kind: "dictionary";
+      contextId: number;
+      selectedResultId: string;
+      entryId: string;
+      headword: string;
+      definition: string;
+      source: string;
+      linkedStrongNumber?: string;
+    }
+  | {
+      kind: "topic";
+      contextId: number;
+      selectedResultId: string;
+      topicId: string;
+      headword: string;
+      definition: string;
+      source: string;
+    };
+
+export async function fetchDictionaryStudyContext(
+  context: DictionarySelectionContext,
+): Promise<{ references: DictionaryReference[] }> {
+  return invokeDesktop<{ references: DictionaryReference[] }>("lookup_dictionary_study_context", {
+    slug: context.kind === "dictionary" ? context.entryId : undefined,
+    strongNumber: context.kind === "strong" ? context.strongNumber : undefined,
+    topicSubject: context.kind === "topic" ? context.topicId : undefined,
     translationCode: getStoredEnglishTranslation(),
   });
 }
@@ -326,4 +378,28 @@ export async function searchSessions(query: string): Promise<{ sessions: Session
 export async function generateSessionPDF(title: string, content: string): Promise<Uint8Array> {
   const bytes = await invokeDesktop<number[]>("generate_session_pdf", { title, content });
   return new Uint8Array(bytes);
+}
+
+export interface SavedPdf {
+  cancelled: boolean;
+  bytes_written: number;
+  path: string | null;
+  generated_bytes: number;
+  source_file_size: number;
+  presentation: "completed" | "cancelled" | "saved";
+}
+
+export async function saveSessionPDF(title: string, content: string): Promise<SavedPdf> {
+  return invokeDesktop<SavedPdf>("save_session_pdf", { title, content });
+}
+
+export interface TtsVoice {
+  id: string;
+  name: string;
+  language: string;
+  gender: "male" | "female" | null;
+}
+
+export async function listTtsVoices(): Promise<TtsVoice[]> {
+  return invokeDesktop<TtsVoice[]>("list_tts_voices");
 }

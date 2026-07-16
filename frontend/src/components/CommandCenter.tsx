@@ -5,6 +5,8 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Search, Terminal, BookOpen, BookMarked, Users, Command } from "lucide-react";
 import { searchScriptures, searchLexicon, fetchBiography } from "@/lib/api";
 import { BIBLE_BOOKS, getBookName } from "@/lib/books";
+import { createPortal } from "react-dom";
+import { OPEN_COMMAND_CENTER_EVENT } from "@/components/HeaderActions";
 
 interface CommandCenterProps {
   onNavigate: (book: string, chapter: number, verse?: number) => void;
@@ -38,7 +40,12 @@ export default function CommandCenter({
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    const handleOpen = () => setIsOpen(true);
+    window.addEventListener(OPEN_COMMAND_CENTER_EVENT, handleOpen);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener(OPEN_COMMAND_CENTER_EVENT, handleOpen);
+    };
   }, []);
 
   useEffect(() => {
@@ -142,20 +149,11 @@ export default function CommandCenter({
     }
   };
 
-  return (
+  const overlay = typeof document !== "undefined" && createPortal(
     <>
-      <button
-        type="button"
-        onClick={() => setIsOpen(true)}
-        aria-label="Open command center"
-        className="fixed right-4 top-[calc(1rem+env(safe-area-inset-top))] z-40 flex min-h-11 items-center gap-2 rounded-full border border-slate-200 bg-white/95 px-3.5 text-sm font-bold text-slate-700 shadow-lg shadow-slate-200/60 backdrop-blur-xl transition-transform active:scale-95"
-      >
-        <Command size={18} className="text-blue-600" />
-        <span className="hidden sm:inline">Quick find</span>
-      </button>
-    <AnimatePresence>
-      {isOpen && (
-        <div className="fixed inset-0 z-50 flex items-start justify-center pt-24 px-4">
+      <AnimatePresence>
+        {isOpen && (
+          <div className="global-modal-backdrop fixed inset-0 flex items-start justify-center px-[max(1rem,env(safe-area-inset-left))] pb-[max(1rem,env(safe-area-inset-bottom))] pt-[max(6rem,calc(env(safe-area-inset-top)+1rem))]">
           {/* Backdrop Blur */}
           <motion.div
             initial={{ opacity: 0 }}
@@ -171,7 +169,7 @@ export default function CommandCenter({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: -20 }}
             transition={{ type: "spring", duration: 0.3 }}
-            className="relative w-full max-w-2xl rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl flex flex-col max-h-[550px] z-10"
+            className="global-modal-content relative w-full max-w-2xl rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xl flex flex-col max-h-[min(550px,calc(var(--app-height)-8rem))]"
           >
             {/* Input Header */}
             <div className="flex items-center gap-3.5 px-5 py-4 border-b border-slate-200 bg-slate-50/50">
@@ -190,7 +188,7 @@ export default function CommandCenter({
             </div>
 
             {/* Content List */}
-            <div className="flex-1 overflow-y-auto p-4">
+            <div className="touch-scroll flex-1 overflow-y-auto p-4">
               {/* Empty state suggestions */}
               {!inputVal.trim() && (
                 <div className="p-1">
@@ -340,9 +338,12 @@ export default function CommandCenter({
               )}
             </div>
           </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
-    </>
+          </div>
+        )}
+      </AnimatePresence>
+    </>,
+    document.body,
   );
+
+  return overlay;
 }

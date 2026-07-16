@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useState } from "react";
 import Image from "next/image";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getBackendStatus, type BackendStatus } from "@/lib/api";
+import { UI_TIMING } from "@/lib/uiTiming";
 
 interface IpcGateContextValue {
   status: BackendStatus;
@@ -34,6 +35,9 @@ export default function IpcGateProvider({ children }: { children: React.ReactNod
   const [bridgeReady, setBridgeReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [gateVisible, setGateVisible] = useState(true);
+  const [fading, setFading] = useState(false);
+  const startedAt = useState(() => Date.now())[0];
 
   useEffect(() => {
     let cancelled = false;
@@ -80,7 +84,21 @@ export default function IpcGateProvider({ children }: { children: React.ReactNod
   }, [attempt]);
 
   const databaseReady = status.database === "ready";
-  if (!databaseReady) {
+  useEffect(() => {
+    if (!databaseReady) return;
+    const remaining = Math.max(0, UI_TIMING.startupMinimumMs - (Date.now() - startedAt));
+    const fadeTimer = window.setTimeout(() => setFading(true), remaining);
+    const hideTimer = window.setTimeout(
+      () => setGateVisible(false),
+      remaining + UI_TIMING.startupFadeMs,
+    );
+    return () => {
+      window.clearTimeout(fadeTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, [databaseReady, startedAt]);
+
+  if (gateVisible) {
     const databaseFailed = status.database === "failed";
     const message = error
       ? "Rhelo could not connect to its local engine."
@@ -92,7 +110,7 @@ export default function IpcGateProvider({ children }: { children: React.ReactNod
     const progress = error || databaseFailed ? 100 : bridgeReady ? 58 : 18;
 
     return (
-      <main className="relative flex min-h-[100dvh] w-full items-center justify-center overflow-hidden bg-[#fbfdff] px-6 text-slate-900">
+      <main className={`app-shell relative flex w-full items-center justify-center overflow-hidden bg-[#fbfdff] px-6 text-slate-900 transition-opacity duration-[240ms] motion-reduce:transition-none ${fading ? "opacity-0" : "opacity-100"}`}>
         <div className="absolute left-1/2 top-[44%] h-72 w-[42rem] -translate-x-1/2 rounded-full bg-blue-200/30 blur-[90px]" />
         <div className="absolute inset-x-0 bottom-0 h-[30vh] min-h-52 overflow-hidden" aria-hidden="true">
           <svg className="h-full w-full" viewBox="0 0 1440 320" preserveAspectRatio="none">
@@ -107,8 +125,15 @@ export default function IpcGateProvider({ children }: { children: React.ReactNod
           aria-live="polite"
           aria-busy={!error && !databaseFailed}
         >
-          <div className="mb-7 flex h-24 w-24 items-center justify-center rounded-[2rem] border border-blue-100 bg-white shadow-[0_22px_60px_rgba(37,99,235,0.14)]">
-            <Image src="/rhelologo.png" alt="Rhelo" width={64} height={64} priority />
+          <div className="mb-7 h-24 w-24 overflow-hidden rounded-[2rem] shadow-[0_22px_60px_rgba(37,99,235,0.14)]">
+            <Image
+              src="/rhelo-logo.png"
+              alt="Rhelo"
+              width={192}
+              height={192}
+              priority
+              className="h-full w-full object-cover object-center"
+            />
           </div>
           <p className="text-[11px] font-bold uppercase tracking-[0.34em] text-blue-600">Rhelo</p>
           <h1 className="mt-3 text-3xl font-semibold tracking-[-0.03em]">Your study space is waking up</h1>

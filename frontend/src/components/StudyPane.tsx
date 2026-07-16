@@ -1,11 +1,13 @@
 "use client";
 
-import { useState, useEffect, type ReactNode } from "react";
+import { useState, useEffect, useRef, type ReactNode } from "react";
 import { Loader2, MapPin, Volume2, ChevronDown, ChevronLeft, ChevronRight, Plus, Notebook } from "lucide-react";
-import { fetchVerseDetails, lookupLexicon, fetchOccurrences, fetchSessions, createSession, updateSession } from "@/lib/api";
+import { fetchDictionaryStudyContext, fetchVerseDetails, lookupLexicon, fetchOccurrences, fetchSessions, createSession, updateSession, type DictionarySelectionContext } from "@/lib/api";
 import { useEnglishTranslation } from "@/components/EnglishTranslationProvider";
 import { getBookName } from "@/lib/books";
 import { setGlassDragImage } from "@/lib/drag";
+import { beginPointerDrag, endPointerDrag, movePointerDrag } from "@/lib/pointerDrag";
+import { invokeSpeech } from "@/lib/speech";
 
 const addDateHeaderIfNeeded = (currentContent: string) => {
   const today = new Date();
@@ -94,10 +96,11 @@ interface Occurrence {
 }
 
 interface StudyPaneProps {
-  verseId: string;
+  verseId?: string;
   onVerseClick?: (verseId: string) => void;
   initialTab?: "verse" | "lexicon";
   initialLexiconWord?: string | null;
+  dictionaryContext?: DictionarySelectionContext;
 }
 
 function CollapsibleSection({ title, children }: { title: string; children: ReactNode }) {
@@ -191,13 +194,14 @@ function getTransliteration(text: string): string {
   return "";
 }
 
-export default function StudyPane({ verseId, onVerseClick, initialTab, initialLexiconWord }: StudyPaneProps) {
+export default function StudyPane({ verseId, onVerseClick, initialTab, initialLexiconWord, dictionaryContext }: StudyPaneProps) {
   const { activeEnglishTranslation } = useEnglishTranslation();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [verseData, setVerseData] = useState<VerseDetail | null>(null);
   const [activeTab, setActiveTab] = useState<"verse" | "lexicon" | "sessions">("lexicon"); // default active to lexicon always!
   const [activeLexiconWord, setActiveLexiconWord] = useState<string | null>(null);
+  const resourceRequestRef = useRef(0);
 
   interface StudyPaneSession {
     session_id: string;
@@ -340,29 +344,107 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
   const [occurrences, setOccurrences] = useState<Occurrence[]>([]);
   const [occurrencesLoading, setOccurrencesLoading] = useState(false);
 
-  const loadLexicon = async (word: string) => {
+  const loadLexicon = async (word: string, requestId = ++resourceRequestRef.current) => {
     setLexiconLoading(true);
     setOccurrencesLoading(true);
     try {
-      const data = await lookupLexicon(word);
+      const [data, occData] = await Promise.all([
+        lookupLexicon(word),
+        fetchOccurrences(word),
+      ]);
+      if (resourceRequestRef.current !== requestId) return;
       setLexiconData(data.results || []);
-      const occData = await fetchOccurrences(word);
       setOccurrences(occData.occurrences || []);
     } catch {
+      if (resourceRequestRef.current !== requestId) return;
       setLexiconData([]);
       setOccurrences([]);
     } finally {
-      setLexiconLoading(false);
-      setOccurrencesLoading(false);
+      if (resourceRequestRef.current === requestId) {
+        setLexiconLoading(false);
+        setOccurrencesLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     let cancelled = false;
+    const requestId = ++resourceRequestRef.current;
+    const isCurrent = () => !cancelled && resourceRequestRef.current === requestId;
     const loadDetails = async () => {
       setLoading(true);
       setError(null);
+      setVerseData(null);
+      setLexiconData([]);
+      setOccurrences([]);
+      setActiveLexiconWord(null);
       try {
+        if (dictionaryContext) {
+          const contextResult = await fetchDictionaryStudyContext(dictionaryContext);
+          if (!isCurrent()) return;
+          const references = contextResult.references;
+          const title = dictionaryContext.kind === "strong"
+            ? dictionaryContext.lemma
+            : dictionaryContext.headword;
+          const lexiconWord = dictionaryContext.kind === "strong"
+            ? dictionaryContext.strongNumber
+            : dictionaryContext.kind === "dictionary"
+              ? dictionaryContext.linkedStrongNumber || null
+              : null;
+          setVerseData({
+            verse: {
+              id: dictionaryContext.kind === "strong"
+                ? dictionaryContext.strongNumber
+                : `[DICT] ${title}`,
+              book: "",
+              chapter: 0,
+              verse: 0,
+              text_en: dictionaryContext.definition,
+              text_original: "",
+              text_hi: "",
+              text_te: "",
+              text_ml: "",
+              text_ta: "",
+              cross_references_count: references.length,
+              places_count: 0,
+              commentaries: [],
+              morphology: [],
+            },
+            commentaries: [],
+            places: [],
+            events: [],
+            cross_references: references.map((reference) => ({
+              to_verse: reference.id,
+              votes: 0,
+              text_en: reference.text_en,
+            })),
+          });
+          setActiveLexiconWord(lexiconWord);
+          setActiveTab(initialTab === "lexicon" && lexiconWord ? "lexicon" : "verse");
+          if (lexiconWord) {
+            setLexiconLoading(true);
+            setOccurrencesLoading(true);
+            try {
+              const lexicon = await lookupLexicon(lexiconWord);
+              if (!isCurrent()) return;
+              setLexiconData(lexicon.results || []);
+              setOccurrences(references.map((reference) => ({
+                id: reference.id,
+                book: reference.book,
+                chapter: reference.chapter,
+                verse: reference.verse,
+                text_en: reference.text_en,
+              })));
+            } finally {
+              if (isCurrent()) {
+                setLexiconLoading(false);
+                setOccurrencesLoading(false);
+              }
+            }
+          }
+          return;
+        }
+        if (!verseId) throw new Error("A verse or dictionary context is required.");
         const data = await fetchVerseDetails(verseId);
         if (!cancelled) {
           setVerseData(data);
@@ -370,42 +452,14 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
           
           if (initialLexiconWord) {
             setActiveLexiconWord(initialLexiconWord);
-            // Must fetch lexicon details for the initial word
-            setLexiconLoading(true);
-            setOccurrencesLoading(true);
-            try {
-              const lexData = await lookupLexicon(initialLexiconWord);
-              setLexiconData(lexData.results || []);
-              const occData = await fetchOccurrences(initialLexiconWord);
-              setOccurrences(occData.occurrences || []);
-            } catch {
-              setLexiconData([]);
-              setOccurrences([]);
-            } finally {
-              setLexiconLoading(false);
-              setOccurrencesLoading(false);
-            }
+            await loadLexicon(initialLexiconWord, requestId);
           } else {
             // If morphology is available, select the first word automatically
             const morphWords = data.verse?.morphology || [];
             if (morphWords.length > 0) {
               const firstWord = morphWords[0];
               setActiveLexiconWord(firstWord.lemma || firstWord.word);
-              // Must fetch lexicon details for the first word
-              setLexiconLoading(true);
-              setOccurrencesLoading(true);
-              try {
-                const lexData = await lookupLexicon(firstWord.lemma || firstWord.word);
-                setLexiconData(lexData.results || []);
-                const occData = await fetchOccurrences(firstWord.lemma || firstWord.word);
-                setOccurrences(occData.occurrences || []);
-              } catch {
-                setLexiconData([]);
-                setOccurrences([]);
-              } finally {
-                setLexiconLoading(false);
-                setOccurrencesLoading(false);
-              }
+              await loadLexicon(firstWord.lemma || firstWord.word, requestId);
             } else {
               // Extract first word from text_original as fallback
               const rawWords = (data.verse?.text_original || "").split(/\s+/);
@@ -413,20 +467,7 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
               if (cleanWords.length > 0) {
                 const firstWord = cleanWords[0];
                 setActiveLexiconWord(firstWord);
-                setLexiconLoading(true);
-                setOccurrencesLoading(true);
-                try {
-                  const lexData = await lookupLexicon(firstWord);
-                  setLexiconData(lexData.results || []);
-                  const occData = await fetchOccurrences(firstWord);
-                  setOccurrences(occData.occurrences || []);
-                } catch {
-                  setLexiconData([]);
-                  setOccurrences([]);
-                } finally {
-                  setLexiconLoading(false);
-                  setOccurrencesLoading(false);
-                }
+                await loadLexicon(firstWord, requestId);
               } else {
                 setActiveLexiconWord(null);
                 setActiveTab(initialTab || "verse");
@@ -449,25 +490,26 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
     return () => {
       cancelled = true;
     };
-  }, [verseId, initialTab, initialLexiconWord, activeEnglishTranslation]);
+  }, [verseId, dictionaryContext?.contextId, initialTab, initialLexiconWord, activeEnglishTranslation]);
 
   const handleLexiconWordSelect = (word: string) => {
     setActiveLexiconWord(word);
     loadLexicon(word);
   };
 
-  const speakWord = (word: string, isGreek: boolean) => {
-    if (typeof window !== "undefined" && window.speechSynthesis) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(word);
-      utterance.lang = isGreek ? "el-GR" : "he-IL";
-      window.speechSynthesis.speak(utterance);
+  const handlePlayAudio = async (lemma: string) => {
+    if (dictionaryContext?.kind === "strong") {
+      await invokeSpeech("stop_speech", {}).catch(() => {});
+      await invokeSpeech("speak_text", {
+        text: lemma,
+        lang: dictionaryContext.language,
+      });
+      return;
     }
-  };
-
-  const handlePlayAudio = (lemma: string) => {
-    const isOT = verseId.startsWith("GEN") || verseId.startsWith("EXO") || verseId.startsWith("LEV") || verseId.startsWith("NUM") || verseId.startsWith("DEU") || verseId.startsWith("JOS") || verseId.startsWith("JDG") || verseId.startsWith("RUT") || verseId.startsWith("1SA") || verseId.startsWith("2SA") || verseId.startsWith("1KI") || verseId.startsWith("2KI") || verseId.startsWith("1CH") || verseId.startsWith("2CH") || verseId.startsWith("EZR") || verseId.startsWith("NEH") || verseId.startsWith("EST") || verseId.startsWith("JOB") || verseId.startsWith("PSA") || verseId.startsWith("PRO") || verseId.startsWith("ECC") || verseId.startsWith("SNG") || verseId.startsWith("ISA") || verseId.startsWith("JER") || verseId.startsWith("LAM") || verseId.startsWith("EZK") || verseId.startsWith("DAN") || verseId.startsWith("HOS") || verseId.startsWith("JOL") || verseId.startsWith("AMO") || verseId.startsWith("OBD") || verseId.startsWith("JON") || verseId.startsWith("MIC") || verseId.startsWith("NAM") || verseId.startsWith("HAB") || verseId.startsWith("ZEP") || verseId.startsWith("HAG") || verseId.startsWith("ZEC") || verseId.startsWith("MAL");
-    speakWord(lemma, !isOT);
+    const currentVerseId = verseId || "";
+    const isOT = currentVerseId.startsWith("GEN") || currentVerseId.startsWith("EXO") || currentVerseId.startsWith("LEV") || currentVerseId.startsWith("NUM") || currentVerseId.startsWith("DEU") || currentVerseId.startsWith("JOS") || currentVerseId.startsWith("JDG") || currentVerseId.startsWith("RUT") || currentVerseId.startsWith("1SA") || currentVerseId.startsWith("2SA") || currentVerseId.startsWith("1KI") || currentVerseId.startsWith("2KI") || currentVerseId.startsWith("1CH") || currentVerseId.startsWith("2CH") || currentVerseId.startsWith("EZR") || currentVerseId.startsWith("NEH") || currentVerseId.startsWith("EST") || currentVerseId.startsWith("JOB") || currentVerseId.startsWith("PSA") || currentVerseId.startsWith("PRO") || currentVerseId.startsWith("ECC") || currentVerseId.startsWith("SNG") || currentVerseId.startsWith("ISA") || currentVerseId.startsWith("JER") || currentVerseId.startsWith("LAM") || currentVerseId.startsWith("EZK") || currentVerseId.startsWith("DAN") || currentVerseId.startsWith("HOS") || currentVerseId.startsWith("JOL") || currentVerseId.startsWith("AMO") || currentVerseId.startsWith("OBD") || currentVerseId.startsWith("JON") || currentVerseId.startsWith("MIC") || currentVerseId.startsWith("NAM") || currentVerseId.startsWith("HAB") || currentVerseId.startsWith("ZEP") || currentVerseId.startsWith("HAG") || currentVerseId.startsWith("ZEC") || currentVerseId.startsWith("MAL");
+    await invokeSpeech("stop_speech", {}).catch(() => {});
+    await invokeSpeech("speak_text", { text: lemma, lang: isOT ? "he" : "el" });
   };
 
   if (loading) {
@@ -496,6 +538,16 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
     (m) => m.lemma === activeLexiconWord || m.word === activeLexiconWord
   );
   const hasMultipleWords = morphWords.length > 1;
+  const dictionaryTitle = dictionaryContext
+    ? dictionaryContext.kind === "strong"
+      ? dictionaryContext.lemma
+      : dictionaryContext.headword
+    : null;
+  const displayedLexiconWord = dictionaryContext?.kind === "strong"
+    ? dictionaryContext.lemma
+    : activeWordIndex !== -1
+      ? morphWords[activeWordIndex].word
+      : activeLexiconWord;
 
   const cycleWord = (direction: number) => {
     if (morphWords.length === 0) return;
@@ -519,9 +571,9 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
           }`}
           style={{ color: activeTab === "verse" ? "#2563eb" : undefined, borderColor: activeTab === "verse" ? "#2563eb" : undefined }}
         >
-          VERSE STUDY
+          {dictionaryContext ? "REFERENCES" : "VERSE STUDY"}
         </button>
-        {activeLexiconWord && (
+        {(activeLexiconWord || dictionaryContext) && (
           <button
             onClick={() => setActiveTab("lexicon")}
             className={`flex-1 py-4 text-center border-b-2 font-sans transition-all cursor-pointer ${
@@ -556,12 +608,24 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                 {verseData.verse.id}
               </span>
               <h3 className="text-xl font-bold font-sans text-slate-900 mt-2">
-                {getBookName(verseData.verse.book)} {verseData.verse.chapter}:{verseData.verse.verse}
+                {dictionaryContext
+                  ? dictionaryTitle
+                  : `${getBookName(verseData.verse.book)} ${verseData.verse.chapter}:${verseData.verse.verse}`}
               </h3>
+              {dictionaryContext && (
+                <>
+                  <div className="mt-1 text-xs font-bold uppercase tracking-wider text-slate-400">
+                    {dictionaryContext.source}
+                  </div>
+                  <p className="touch-scroll mt-4 max-h-[34dvh] overflow-y-auto whitespace-pre-line rounded-xl border border-slate-200 bg-slate-50 p-4 text-[16px] leading-relaxed text-slate-700 select-text">
+                    {dictionaryContext.definition}
+                  </p>
+                </>
+              )}
             </div>
 
             {/* Commentary */}
-            {verseData.commentaries.length > 0 ? (
+            {!dictionaryContext && (verseData.commentaries.length > 0 ? (
               <CollapsibleSection title="Matthew Henry Commentary">
                 {verseData.commentaries.map((c, i) => (
                   <p
@@ -579,7 +643,7 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
               <div className="text-sm italic p-4 text-center text-slate-500 border border-slate-100 rounded-xl">
                 No commentaries available for this verse.
               </div>
-            )}
+            ))}
 
             {/* Cross References */}
             {verseData.cross_references.length > 0 && (
@@ -600,9 +664,11 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                         >
                           {cr.to_verse}
                         </button>
-                        <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">
-                          {cr.votes} votes
-                        </span>
+                        {!dictionaryContext && (
+                          <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-700">
+                            {cr.votes} votes
+                          </span>
+                        )}
                       </div>
                       <p className="text-sm leading-relaxed text-slate-700 italic font-prose">
                         &ldquo;{cr.text_en || "Verse text not available"}&rdquo;
@@ -611,6 +677,11 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                   ))}
                 </div>
               </CollapsibleSection>
+            )}
+            {dictionaryContext && verseData.cross_references.length === 0 && (
+              <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-sm text-slate-500">
+                This entry has no linked Scripture references in the bundled database.
+              </div>
             )}
 
             {/* Places */}
@@ -685,10 +756,16 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                 </div>
                 <div className="flex items-center justify-center gap-1.5">
                   <span className="text-xl font-serif font-bold text-slate-900 leading-normal">
-                    {activeWordIndex !== -1 ? morphWords[activeWordIndex].word : activeLexiconWord}
+                    {displayedLexiconWord}
                   </span>
                   <button
-                    onClick={() => handlePlayAudio(activeWordIndex !== -1 ? (morphWords[activeWordIndex].lemma || morphWords[activeWordIndex].word) : activeLexiconWord)}
+                    onClick={() => handlePlayAudio(
+                      dictionaryContext?.kind === "strong"
+                        ? dictionaryContext.lemma
+                        : activeWordIndex !== -1
+                          ? (morphWords[activeWordIndex].lemma || morphWords[activeWordIndex].word)
+                          : activeLexiconWord,
+                    )}
                     className="p-0.5 rounded-full text-slate-400 hover:text-blue-600 hover:bg-slate-100 transition-all cursor-pointer"
                   >
                     <Volume2 size={13} />
@@ -697,6 +774,13 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                 {activeWordIndex !== -1 && morphWords[activeWordIndex].lemma && (
                   <div className="text-[10px] text-slate-500 font-sans mt-0.5">
                     Lemma: <span className="font-semibold text-slate-700">{morphWords[activeWordIndex].lemma}</span>
+                  </div>
+                )}
+                {dictionaryContext?.kind === "strong" && (
+                  <div className="text-[10px] text-slate-500 font-sans mt-0.5">
+                    Strong&apos;s: <span className="font-semibold text-slate-700">{dictionaryContext.strongNumber}</span>
+                    {" · "}
+                    {dictionaryContext.language === "he" ? "Hebrew" : "Greek"}
                   </div>
                 )}
               </div>
@@ -735,7 +819,16 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                         draggable
                         onDragStart={(e) => handleStudyPaneDragStart(e, `[LEXICON] ${item.strongs_id} (${item.lemma})`, item.definition)}
                         onDragEnd={handleStudyPaneDragEnd}
-                        className="text-sm leading-relaxed text-slate-700 whitespace-pre-line bg-slate-50 p-3 rounded-lg border border-slate-150 font-serif cursor-grab hover:bg-slate-100/50 transition-colors"
+                        onPointerDown={(event) => beginPointerDrag(event, {
+                          payload: {
+                            verseId: `[LEXICON] ${item.strongs_id} (${item.lemma})`,
+                            translations: [{ label: "Lexicon", text: item.definition }],
+                          },
+                          label: item.lemma,
+                        })}
+                        onPointerMove={movePointerDrag}
+                        onPointerUp={endPointerDrag}
+                        className="pointer-drag-source text-sm leading-relaxed text-slate-700 whitespace-pre-line bg-slate-50 p-3 rounded-lg border border-slate-150 font-serif cursor-grab hover:bg-slate-100/50 transition-colors"
                       >
                         {item.definition}
                       </p>
@@ -763,8 +856,19 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                       draggable
                       onDragStart={(e) => handleStudyPaneDragStart(e, o.id, o.text_en)}
                       onDragEnd={handleStudyPaneDragEnd}
-                      onClick={() => onVerseClick?.(o.id)}
-                      className="text-left p-3.5 rounded-lg border border-slate-200 hover:border-blue-300 bg-white hover:bg-blue-50 transition-all cursor-grab active:cursor-grabbing shadow-xs block w-full"
+                      onPointerDown={(event) => beginPointerDrag(event, {
+                        payload: {
+                          verseId: o.id,
+                          translations: [{ label: "Reference", text: o.text_en }],
+                        },
+                        label: o.id,
+                      })}
+                      onPointerMove={movePointerDrag}
+                      onPointerUp={(event) => {
+                        const outcome = endPointerDrag(event);
+                        if (outcome === "tap") onVerseClick?.(o.id);
+                      }}
+                      className="pointer-drag-source text-left p-3.5 rounded-lg border border-slate-200 hover:border-blue-300 bg-white hover:bg-blue-50 transition-all cursor-grab active:cursor-grabbing shadow-xs block w-full"
                     >
                       <div className="font-semibold text-blue-600 text-xs font-sans mb-1">
                         {getBookName(o.book)} {o.chapter}:{o.verse}
@@ -779,6 +883,13 @@ export default function StudyPane({ verseId, onVerseClick, initialTab, initialLe
                 </div>
               )}
             </CollapsibleSection>
+          </div>
+        )}
+        {activeTab === "lexicon" && !activeLexiconWord && dictionaryContext && (
+          <div className="flex h-full items-center justify-center p-6">
+            <div className="max-w-sm rounded-xl border border-dashed border-slate-200 p-6 text-center text-sm text-slate-500">
+              No linked Hebrew or Greek lexicon entry is available for this dictionary item.
+            </div>
           </div>
         )}
 

@@ -7,6 +7,8 @@ import { getBookName } from "@/lib/books";
 import BookChapterPickerModal from "./BookChapterPickerModal";
 import { setGlassDragImage } from "@/lib/drag";
 import { useEnglishTranslation } from "@/components/EnglishTranslationProvider";
+import { beginPointerDrag, endPointerDrag, movePointerDrag } from "@/lib/pointerDrag";
+import HeaderActions from "@/components/HeaderActions";
 
 interface MapPlace {
   name: string;
@@ -442,11 +444,12 @@ export default function MapView({ book, chapter, onNavigate }: MapViewProps) {
     <div className="flex h-full w-full overflow-hidden bg-slate-50">
       {/* Places Sidebar */}
       <div className="w-96 border-r border-slate-200 flex flex-col shrink-0 bg-white">
-        <div className="h-16 px-5 border-b border-slate-200 flex items-center gap-2.5 shrink-0">
+        <div className="min-h-16 px-3 py-2 sm:px-5 border-b border-slate-200 flex flex-wrap items-center gap-2.5 shrink-0">
           <Compass size={20} className="text-blue-600" />
-          <h3 className="font-bold text-base text-slate-900 font-sans">
+          <h3 className="min-w-0 flex-1 font-bold text-base text-slate-900 font-sans">
             GIS Geography Map
           </h3>
+          <HeaderActions />
         </div>
 
         {/* Navigation Tabs */}
@@ -539,8 +542,17 @@ export default function MapView({ book, chapter, onNavigate }: MapViewProps) {
                       draggable
                       onDragStart={(e) => handleDragStart(e, place.name, place.latitude, place.longitude, place.verse_id)}
                       onDragEnd={handleDragEnd}
+                      onPointerDown={(event) => beginPointerDrag(event, {
+                        payload: {
+                          verseId: place.verse_id || `[PLACE] ${place.name}`,
+                          translations: [{ label: "Map", text: place.text_en || place.name }],
+                        },
+                        label: place.name,
+                      })}
+                      onPointerMove={movePointerDrag}
+                      onPointerUp={endPointerDrag}
                       onClick={() => handlePlaceSelect(place)}
-                      className="w-full text-left p-3.5 rounded-xl text-base hover:bg-slate-50 transition-all flex items-start gap-3 cursor-grab active:cursor-grabbing border border-transparent hover:border-slate-200 font-sans"
+                      className="pointer-drag-source w-full text-left p-3.5 rounded-xl text-base hover:bg-slate-50 transition-all flex items-start gap-3 cursor-grab active:cursor-grabbing border border-transparent hover:border-slate-200 font-sans"
                       style={{
                         background: isSelected ? "rgba(37, 99, 235, 0.05)" : "transparent",
                         borderColor: isSelected ? "rgba(37, 99, 235, 0.2)" : "transparent",
@@ -596,8 +608,17 @@ export default function MapView({ book, chapter, onNavigate }: MapViewProps) {
                       draggable
                       onDragStart={(e) => handleDragStart(e, point.place_name, point.latitude, point.longitude, point.associated_verse_id || undefined)}
                       onDragEnd={handleDragEnd}
+                      onPointerDown={(event) => beginPointerDrag(event, {
+                        payload: {
+                          verseId: point.associated_verse_id || `[PLACE] ${point.place_name}`,
+                          translations: [{ label: "Map route", text: point.text_en || point.place_name }],
+                        },
+                        label: point.place_name,
+                      })}
+                      onPointerMove={movePointerDrag}
+                      onPointerUp={endPointerDrag}
                       onClick={() => handleRoutePointClick(point)}
-                      className="w-full text-left p-3.5 rounded-xl text-base hover:bg-slate-50 transition-all flex items-start gap-3 cursor-grab active:cursor-grabbing border border-transparent hover:border-slate-200 font-sans"
+                      className="pointer-drag-source w-full text-left p-3.5 rounded-xl text-base hover:bg-slate-50 transition-all flex items-start gap-3 cursor-grab active:cursor-grabbing border border-transparent hover:border-slate-200 font-sans"
                       style={{
                         background: isSelected ? "rgba(37, 99, 235, 0.05)" : "transparent",
                         borderColor: isSelected ? "rgba(37, 99, 235, 0.2)" : "transparent",

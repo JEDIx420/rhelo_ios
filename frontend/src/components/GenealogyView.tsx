@@ -5,6 +5,7 @@ import { motion } from "framer-motion";
 import { Compass as CompassIcon, Search as SearchIcon, Users as UsersIcon, Loader2 as LoaderIcon, ChevronRight as ChevronRightIcon } from "lucide-react";
 import { fetchBiography } from "@/lib/api";
 import { getBookName } from "@/lib/books";
+import HeaderActions from "@/components/HeaderActions";
 
 const formatNodeName = (name: string) => {
   if (!name) return "";
@@ -58,42 +59,124 @@ export default function GenealogyView({
   // Zoom/pan canvas state
   const [scale, setScale] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const [isDragging, setIsDragging] = useState(false);
-  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+  const transformRef = useRef<SVGGElement>(null);
+  const liveTransformRef = useRef({ scale: 1, x: 0, y: 0 });
+  const transformFrameRef = useRef(0);
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+  const gestureRef = useRef<{
+    pointers: Map<number, { x: number; y: number }>;
+    startOffset: { x: number; y: number };
+    startScale: number;
+    startDistance: number;
+    moved: boolean;
+  }>({ pointers: new Map(), startOffset: { x: 0, y: 0 }, startScale: 1, startDistance: 0, moved: false });
 
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0) return;
-    setIsDragging(true);
-    setDragStart({ x: e.clientX - offset.x, y: e.clientY - offset.y });
+  const applyLiveTransform = () => {
+    transformFrameRef.current = 0;
+    const transform = liveTransformRef.current;
+    transformRef.current?.setAttribute(
+      "transform",
+      `translate(${transform.x}, ${transform.y}) scale(${transform.scale})`,
+    );
   };
 
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (!isDragging) return;
-    setOffset({
-      x: e.clientX - dragStart.x,
-      y: e.clientY - dragStart.y
-    });
+  const scheduleLiveTransform = () => {
+    if (!transformFrameRef.current) {
+      transformFrameRef.current = window.requestAnimationFrame(applyLiveTransform);
+    }
   };
 
-  const handleMouseUp = () => {
-    setIsDragging(false);
+  const setCommittedTransform = (nextScale: number, nextOffset: { x: number; y: number }) => {
+    liveTransformRef.current = { scale: nextScale, x: nextOffset.x, y: nextOffset.y };
+    setScale(nextScale);
+    setOffset(nextOffset);
+    scheduleLiveTransform();
+  };
+
+  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const gesture = gestureRef.current;
+    gesture.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    gesture.startOffset = { x: liveTransformRef.current.x, y: liveTransformRef.current.y };
+    gesture.startScale = liveTransformRef.current.scale;
+    gesture.moved = false;
+    const points = [...gesture.pointers.values()];
+    if (points.length === 2) {
+      gesture.startDistance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
+    }
+  };
+
+  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    const previous = gesture.pointers.get(event.pointerId);
+    if (!previous) return;
+    gesture.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    const points = [...gesture.pointers.values()];
+    if (points.length === 1) {
+      const dx = event.clientX - previous.x;
+      const dy = event.clientY - previous.y;
+      if (Math.hypot(dx, dy) > 2) gesture.moved = true;
+      liveTransformRef.current.x += dx;
+      liveTransformRef.current.y += dy;
+      scheduleLiveTransform();
+    } else if (points.length === 2 && gesture.startDistance > 0) {
+      const distance = Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y);
+      liveTransformRef.current.scale = Math.max(0.3, Math.min(3, gesture.startScale * distance / gesture.startDistance));
+      scheduleLiveTransform();
+      gesture.moved = true;
+    }
+  };
+
+  const resetPointer = (event?: React.PointerEvent<HTMLDivElement>) => {
+    if (event) {
+      gestureRef.current.pointers.delete(event.pointerId);
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      if (gestureRef.current.pointers.size === 0) {
+        setScale(liveTransformRef.current.scale);
+        setOffset({ x: liveTransformRef.current.x, y: liveTransformRef.current.y });
+      }
+    } else {
+      gestureRef.current.pointers.clear();
+    }
   };
 
   const handleWheel = (e: React.WheelEvent) => {
     const zoomFactor = 1.08;
-    const nextScale = e.deltaY < 0 ? scale * zoomFactor : scale / zoomFactor;
-    setScale(Math.max(0.3, Math.min(3, nextScale)));
+    const nextScale = e.deltaY < 0
+      ? liveTransformRef.current.scale * zoomFactor
+      : liveTransformRef.current.scale / zoomFactor;
+    setCommittedTransform(
+      Math.max(0.3, Math.min(3, nextScale)),
+      { x: liveTransformRef.current.x, y: liveTransformRef.current.y },
+    );
   };
 
-  const zoomIn = () => setScale(s => Math.min(3, s * 1.2));
-  const zoomOut = () => setScale(s => Math.max(0.3, s / 1.2));
+  const zoomIn = () => setCommittedTransform(
+    Math.min(3, liveTransformRef.current.scale * 1.2),
+    { x: liveTransformRef.current.x, y: liveTransformRef.current.y },
+  );
+  const zoomOut = () => setCommittedTransform(
+    Math.max(0.3, liveTransformRef.current.scale / 1.2),
+    { x: liveTransformRef.current.x, y: liveTransformRef.current.y },
+  );
   const resetZoom = () => {
-    setScale(1);
-    setOffset({ x: 0, y: 0 });
+    setCommittedTransform(1, { x: 0, y: 0 });
   };
 
   const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const reset = () => resetPointer();
+    window.addEventListener("orientationchange", reset);
+    return () => {
+      window.removeEventListener("orientationchange", reset);
+      resetPointer();
+      if (transformFrameRef.current) cancelAnimationFrame(transformFrameRef.current);
+    };
+  }, []);
 
   // Recenter whenever the profile changes
   useEffect(() => {
@@ -112,8 +195,7 @@ export default function GenealogyView({
       const centerY = 200;
 
       const initialScale = 0.85;
-      setScale(initialScale);
-      setOffset({
+      setCommittedTransform(initialScale, {
         x: containerWidth / 2 - centerX * initialScale,
         y: containerHeight / 2 - centerY * initialScale - 20,
       });
@@ -332,11 +414,12 @@ export default function GenealogyView({
     <div className="flex h-full w-full overflow-hidden bg-slate-50">
       {/* Bio Information Sidebar */}
       <div className="w-96 border-r border-slate-200 flex flex-col shrink-0 bg-white shadow-xs">
-        <div className="h-16 px-5 border-b border-slate-200 flex items-center gap-2.5 shrink-0">
+        <div className="min-h-16 px-3 py-2 sm:px-5 border-b border-slate-200 flex flex-wrap items-center gap-2.5 shrink-0">
           <UsersIcon size={20} className="text-blue-600" />
-          <h3 className="font-bold text-base font-sans text-slate-900">
+          <h3 className="min-w-0 flex-1 font-bold text-base font-sans text-slate-900">
             Genealogical Profiles
           </h3>
+          <HeaderActions />
         </div>
 
         {/* Profile Search */}
@@ -440,11 +523,18 @@ export default function GenealogyView({
       {/* SVG Canvas for Tree */}
       <div 
         ref={containerRef}
-        className="flex-1 h-full bg-[#ffffff] relative overflow-hidden select-none cursor-grab active:cursor-grabbing"
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
+        className="genealogy-surface flex-1 h-full bg-[#ffffff] relative overflow-hidden select-none cursor-grab active:cursor-grabbing"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={resetPointer}
+        onPointerCancel={resetPointer}
+        onLostPointerCapture={resetPointer}
+        onClickCapture={(event) => {
+          if (gestureRef.current.moved) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
         onWheel={handleWheel}
       >
         {profile ? (
@@ -457,7 +547,7 @@ export default function GenealogyView({
             </defs>
             <rect width="100%" height="100%" fill="url(#grid)" />
 
-            <g transform={`translate(${offset.x}, ${offset.y}) scale(${scale})`}>
+            <g ref={transformRef} transform={`translate(${offset.x}, ${offset.y}) scale(${scale})`}>
               {/* Draw Relationship Lines */}
               {treeLayout.connections.map((c, i) => {
                 const isHighlighted = hoveredNodeId === c.from || hoveredNodeId === c.to;

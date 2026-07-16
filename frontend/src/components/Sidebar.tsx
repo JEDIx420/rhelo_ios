@@ -41,11 +41,19 @@ export default function Sidebar({
       className="relative hidden h-full flex-col items-center border-r border-slate-200 bg-white shrink-0 z-20 md:flex"
     >
       {/* Brand Header */}
-      <div className="h-16 w-full px-4.5 border-b border-slate-200 flex items-center shrink-0">
-        <div
-          className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0 bg-slate-50 border border-slate-200/60 shadow-xs"
-        >
-          <img src="/rhelologo.png" alt="rhelo" className="w-7 h-7 object-contain" />
+      <div
+        className={`w-full shrink-0 border-b border-slate-200 pb-3 pt-[calc(env(safe-area-inset-top,0px)+14px)] ${
+          expanded
+            ? "flex items-center justify-start px-4"
+            : "flex items-start justify-center"
+        }`}
+      >
+        <div className="h-11 w-11 shrink-0 overflow-hidden rounded-xl shadow-xs">
+          <img
+            src="/rhelo-logo.png"
+            alt="rhelo"
+            className="h-full w-full object-cover object-center"
+          />
         </div>
         <AnimatePresence>
           {expanded && (

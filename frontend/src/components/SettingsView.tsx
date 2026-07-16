@@ -2,7 +2,8 @@
 
 import { useState, useEffect } from "react";
 import { Settings, ShieldCheck, Database, HardDrive, RefreshCw, Info } from "lucide-react";
-import { fetchStats } from "@/lib/api";
+import { fetchStats, listTtsVoices, type TtsVoice } from "@/lib/api";
+import HeaderActions from "@/components/HeaderActions";
 
 interface DBStats {
   verses: number;
@@ -17,6 +18,7 @@ export default function SettingsView() {
   const [stats, setStats] = useState<DBStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [status, setStatus] = useState<"connected" | "disconnected">("disconnected");
+  const [voices, setVoices] = useState<TtsVoice[]>([]);
 
   const loadStats = () => {
     setLoading(true);
@@ -36,13 +38,24 @@ export default function SettingsView() {
 
   useEffect(() => {
     loadStats();
+    listTtsVoices().then(setVoices).catch(() => setVoices([]));
   }, []);
+
+  const voicePreference = (language: string) =>
+    typeof window === "undefined"
+      ? ""
+      : window.localStorage.getItem(`rhelo-tts-voice-${language}`) || "";
+
+  const setVoicePreference = (language: string, voiceId: string) => {
+    if (voiceId) window.localStorage.setItem(`rhelo-tts-voice-${language}`, voiceId);
+    else window.localStorage.removeItem(`rhelo-tts-voice-${language}`);
+  };
 
   return (
     <div className="flex flex-col h-full overflow-hidden bg-slate-50">
       {/* Header - strictly height matched h-16 (64px) */}
       <div
-        className="h-16 px-6 border-b border-slate-200 bg-white shrink-0 flex items-center justify-between shadow-sm"
+        className="min-h-16 px-4 py-2 sm:px-6 border-b border-slate-200 bg-white shrink-0 flex flex-wrap items-center gap-2 shadow-sm"
       >
         <div className="flex items-center gap-2.5">
           <Settings size={20} className="text-blue-600" />
@@ -50,14 +63,16 @@ export default function SettingsView() {
             Settings & Local Data
           </h2>
         </div>
-        <button
-          onClick={loadStats}
-          disabled={loading}
-          className="p-2 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer text-slate-500 hover:text-slate-800"
-          title="Refresh connection status"
-        >
-          <RefreshCw size={18} className={loading ? "animate-spin" : ""} />
-        </button>
+        <HeaderActions>
+          <button
+            onClick={loadStats}
+            disabled={loading}
+            className="p-2 rounded-xl hover:bg-slate-100 transition-colors cursor-pointer text-slate-500 hover:text-slate-800"
+            title="Refresh connection status"
+          >
+            <RefreshCw size={18} className={loading ? "animate-spin" : ""} />
+          </button>
+        </HeaderActions>
       </div>
 
       <div className="flex-1 overflow-y-auto p-8 space-y-8 max-w-4xl">
@@ -137,6 +152,38 @@ export default function SettingsView() {
               </div>
               <span className="text-xs text-slate-400 mt-1 block font-sans">Easton&apos;s & Smith&apos;s dictionaries</span>
             </div>
+          </div>
+        </div>
+
+        {/* Theme Settings Display */}
+        <div>
+          <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-4 font-sans">
+            Speech voices
+          </h4>
+          <div className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm md:grid-cols-3">
+            {[
+              { key: "en", label: "English" },
+              { key: "he", label: "Hebrew" },
+              { key: "el", label: "Greek" },
+            ].map(({ key, label }) => (
+              <label key={key} className="grid gap-2 text-sm font-bold text-slate-700">
+                {label}
+                <select
+                  defaultValue={voicePreference(key)}
+                  onChange={(event) => setVoicePreference(key, event.target.value)}
+                  className="w-full text-base"
+                >
+                  <option value="">Automatic female preference</option>
+                  {voices
+                    .filter((voice) => voice.language.toLowerCase().startsWith(key))
+                    .map((voice) => (
+                      <option key={voice.id} value={voice.id}>
+                        {voice.name}{voice.gender ? ` (${voice.gender})` : ""}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            ))}
           </div>
         </div>
 

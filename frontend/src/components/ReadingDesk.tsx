@@ -25,9 +25,17 @@ import { BIBLE_BOOKS, getBookName } from "@/lib/books";
 import BookChapterPickerModal from "./BookChapterPickerModal";
 import StudyPane from "./StudyPane";
 import { setGlassDragImage } from "@/lib/drag";
+import {
+  beginPointerDrag,
+  cancelPointerDrag,
+  endPointerDrag,
+  movePointerDrag,
+} from "@/lib/pointerDrag";
 import { invokeSpeech } from "@/lib/speech";
+import { isDoubleTap } from "@/lib/gestureArbitration";
 import { useEnglishTranslation } from "@/components/EnglishTranslationProvider";
 import { ENGLISH_TRANSLATIONS } from "@/lib/englishTranslations";
+import { QuickFindTrigger } from "@/components/HeaderActions";
 
 interface TextToken {
   text: string;
@@ -617,7 +625,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
     window.dispatchEvent(dragEvent);
   };
 
-  const activateTouchDrag = (verseId: string, verse: Verse) => {
+  const verseDragPayload = (verseId: string, verse: Verse) => {
     const translations = activeTranslations.map((translation) => {
       const text = (verse[translation.key as keyof Verse] as string) || "";
       return {
@@ -625,9 +633,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
         text,
       };
     });
-    window.dispatchEvent(new CustomEvent("rhelo-drag-start", {
-      detail: { verseId, payload: { verseId, translations } },
-    }));
+    return { verseId, translations };
   };
 
   const handleDragEnd = () => {
@@ -649,11 +655,8 @@ export default function ReadingDesk(props: ReadingDeskProps) {
   const [verseMenu, setVerseMenu] = useState<VerseMenuInfo | null>(null);
   const [copyToast, setCopyToast] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastTapRef = useRef(0);
-  const pointerStartRef = useRef({ x: 0, y: 0 });
-  const longPressTriggeredRef = useRef(false);
+  const lastTapRef = useRef<{ verseId: string; time: number } | null>(null);
 
   const definitionCache = useRef<Record<string, any>>({});
   const loadChapterRef = useRef<AbortController | null>(null);
@@ -1112,57 +1115,60 @@ export default function ReadingDesk(props: ReadingDeskProps) {
     });
   };
 
-  const cancelLongPress = () => {
-    if (longPressTimerRef.current) {
-      clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-  };
-
   const handleVersePointerDown = (event: React.PointerEvent, verse: Verse) => {
-    pointerStartRef.current = { x: event.clientX, y: event.clientY };
-    longPressTriggeredRef.current = false;
-    cancelLongPress();
-    longPressTimerRef.current = setTimeout(() => {
-      longPressTriggeredRef.current = true;
-      activateTouchDrag(verse.id, verse);
-    }, 800);
+    beginPointerDrag(event, {
+      payload: verseDragPayload(verse.id, verse),
+      label: verse.id,
+    });
   };
 
   const handleVersePointerMove = (event: React.PointerEvent) => {
-    const distance = Math.hypot(
-      event.clientX - pointerStartRef.current.x,
-      event.clientY - pointerStartRef.current.y,
-    );
-    if (distance > 10) cancelLongPress();
+    movePointerDrag(event);
   };
 
   const handleVersePointerUp = (event: React.PointerEvent, verse: Verse) => {
-    event.preventDefault();
-    event.stopPropagation();
-    cancelLongPress();
-    if (longPressTriggeredRef.current) {
-      window.setTimeout(handleDragEnd, 450);
-      return;
-    }
+    const outcome = endPointerDrag(event);
+    if (outcome === "drag" || outcome === "cancel" || outcome === "none") return;
 
     const now = event.timeStamp;
-    if (now - lastTapRef.current < 320) {
-      lastTapRef.current = 0;
+    const previousTap = lastTapRef.current;
+    if (isDoubleTap(
+      previousTap && { itemId: previousTap.verseId, time: previousTap.time },
+      { itemId: verse.id, time: now },
+    )) {
+      event.preventDefault();
+      lastTapRef.current = null;
       if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
       openVerseMenu(verse, event.clientX, event.clientY);
       return;
     }
 
-    lastTapRef.current = now;
+    if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+    lastTapRef.current = { verseId: verse.id, time: now };
     singleTapTimerRef.current = setTimeout(() => {
+      if (lastTapRef.current?.verseId === verse.id) lastTapRef.current = null;
       void handleVerseClick(verse.id);
     }, 320);
   };
 
-  useEffect(() => () => {
-    cancelLongPress();
-    if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+  useEffect(() => {
+    const resetGestures = () => {
+      cancelPointerDrag();
+      lastTapRef.current = null;
+      if (singleTapTimerRef.current) clearTimeout(singleTapTimerRef.current);
+    };
+    const handleVisibility = () => {
+      if (document.hidden) resetGestures();
+    };
+    window.addEventListener("orientationchange", resetGestures);
+    window.addEventListener("pagehide", resetGestures);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("orientationchange", resetGestures);
+      window.removeEventListener("pagehide", resetGestures);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      resetGestures();
+    };
   }, []);
 
   const copyToClipboard = (text: string) => {
@@ -1393,18 +1399,24 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                     layout
                     role="button"
                     tabIndex={0}
-                    draggable={false}
+                    draggable
                     onDragStart={(e) => handleDragStart(e as any, v.id, v)}
                     onDragEnd={handleDragEnd}
                     onPointerDown={(event) => handleVersePointerDown(event, v)}
                     onPointerMove={handleVersePointerMove}
                     onPointerUp={(event) => handleVersePointerUp(event, v)}
-                    onPointerCancel={cancelLongPress}
+                    onPointerCancel={cancelPointerDrag}
+                    onLostPointerCapture={cancelPointerDrag}
+                    onDoubleClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openVerseMenu(v, event.clientX, event.clientY);
+                    }}
                     onClick={(event) => event.stopPropagation()}
                     onKeyDown={(event) => {
                       if (event.key === "Enter" || event.key === " ") void handleVerseClick(v.id);
                     }}
-                    className="group touch-pan-y rounded-lg p-3 transition-all duration-150 select-none"
+                    className="pointer-drag-source group rounded-lg p-3 transition-all duration-150 select-none"
                     style={{
                       background: isSelected ? "rgba(52, 211, 153, 0.05)" : "transparent",
                     }}
@@ -1564,10 +1576,10 @@ export default function ReadingDesk(props: ReadingDeskProps) {
             initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.95 }}
-            className="fixed z-50 p-4 rounded-xl border border-slate-200 bg-white max-w-xs text-xs pointer-events-none shadow-md"
+            className="touch-scroll fixed z-50 max-h-[min(55dvh,28rem)] max-w-sm overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 text-xs shadow-md select-text"
             style={{
-              top: hoveredWord.y + 25,
-              left: hoveredWord.x - 20,
+              top: Math.min(hoveredWord.y + 25, (window.visualViewport?.height || window.innerHeight) - 260),
+              left: Math.max(12, Math.min(hoveredWord.x - 20, window.innerWidth - 360)),
             }}
           >
             <div className="font-bold text-sm mb-1 text-slate-800 flex items-center justify-between gap-2">
@@ -1610,9 +1622,7 @@ export default function ReadingDesk(props: ReadingDeskProps) {
             )}
             {hoveredWord.definition ? (
               <div className="mt-2 pt-2 border-t text-slate-700 leading-relaxed italic border-slate-150 p-2.5 bg-slate-50 rounded-lg">
-                {hoveredWord.definition.length > 90
-                  ? hoveredWord.definition.substring(0, 90) + "..."
-                  : hoveredWord.definition}
+                {hoveredWord.definition}
               </div>
             ) : (
               <div className="mt-2 pt-2 border-t text-[10px] text-slate-400 italic border-slate-150 p-2 text-center">
@@ -1726,9 +1736,10 @@ export default function ReadingDesk(props: ReadingDeskProps) {
                           <Volume2 size={13} />
                         </button>
                       </div>
-                    )}
-                  </div>
-                </div>
+          )}
+          <QuickFindTrigger />
+        </div>
+      </div>
                 <button
                   onClick={() => setSelectedLexiconModalWord(null)}
                   className="absolute top-4 right-4 p-2 rounded-full hover:bg-slate-100 text-slate-450 hover:text-slate-700 transition-colors cursor-pointer"

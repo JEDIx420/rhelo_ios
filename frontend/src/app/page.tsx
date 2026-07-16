@@ -8,6 +8,10 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Mic, Save } from "lucide-react";
 import { fetchSessions, updateSession } from "@/lib/api";
 import { readVerseDragPayload, renderVerseDropHtml, VerseDragPayload } from "@/lib/verseDrop";
+import {
+  POINTER_DRAG_CANCEL_EVENT,
+  POINTER_DRAG_END_EVENT,
+} from "@/lib/pointerDrag";
 
 const invokeTauri = async (cmd: string, args: any) => {
   if (typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__ !== undefined) {
@@ -91,6 +95,7 @@ export default function Home() {
 
   // Drag-and-drop overlays state
   const [draggedVerse, setDraggedVerse] = useState<VerseDragPayload | null>(null);
+  const dropZoneRef = useRef<HTMLDivElement>(null);
 
   // Active session states
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -141,6 +146,62 @@ export default function Home() {
     };
   }, []);
 
+  useEffect(() => {
+    let frame = 0;
+    const updateViewport = () => {
+      frame = 0;
+      const height = window.visualViewport?.height || window.innerHeight;
+      document.documentElement.style.setProperty("--app-height", `${Math.round(height)}px`);
+      if (process.env.NODE_ENV !== "production") {
+        const root = document.querySelector<HTMLElement>("[data-rhelo-app-root]");
+        const webViewWidth = document.documentElement.clientWidth;
+        if (root && root.getBoundingClientRect().width < webViewWidth * 0.85) {
+          console.error("[Rhelo viewport assertion]", {
+            activeView,
+            innerWidth: window.innerWidth,
+            innerHeight: window.innerHeight,
+            clientWidth: webViewWidth,
+            clientHeight: document.documentElement.clientHeight,
+            visualViewport: window.visualViewport && {
+              width: window.visualViewport.width,
+              height: window.visualViewport.height,
+              scale: window.visualViewport.scale,
+              offsetLeft: window.visualViewport.offsetLeft,
+              offsetTop: window.visualViewport.offsetTop,
+            },
+            root: {
+              rect: root.getBoundingClientRect().toJSON(),
+              computedWidth: getComputedStyle(root).width,
+              maxWidth: getComputedStyle(root).maxWidth,
+              transform: getComputedStyle(root).transform,
+              position: getComputedStyle(root).position,
+            },
+            orientation: screen.orientation?.type,
+          });
+        }
+      }
+    };
+    const scheduleUpdate = () => {
+      if (!frame) frame = window.requestAnimationFrame(updateViewport);
+    };
+    scheduleUpdate();
+    window.visualViewport?.addEventListener("resize", scheduleUpdate);
+    window.visualViewport?.addEventListener("scroll", scheduleUpdate);
+    window.addEventListener("resize", scheduleUpdate);
+    window.addEventListener("orientationchange", scheduleUpdate);
+    window.addEventListener("pageshow", scheduleUpdate);
+    document.addEventListener("visibilitychange", scheduleUpdate);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      window.visualViewport?.removeEventListener("resize", scheduleUpdate);
+      window.visualViewport?.removeEventListener("scroll", scheduleUpdate);
+      window.removeEventListener("resize", scheduleUpdate);
+      window.removeEventListener("orientationchange", scheduleUpdate);
+      window.removeEventListener("pageshow", scheduleUpdate);
+      document.removeEventListener("visibilitychange", scheduleUpdate);
+    };
+  }, [activeView]);
+
   // Sync active session selection globally
   useEffect(() => {
     const handleActiveSessionChanged = (e: Event) => {
@@ -188,6 +249,47 @@ export default function Home() {
     setActiveSessionTitle(target.title);
     return target.session_id as string;
   };
+
+  const saveDroppedPayload = async (versePayload: VerseDragPayload) => {
+    const sessionsResponse = await fetchSessions();
+    const sessions = sessionsResponse.sessions || [];
+    const targetSession = sessions.find((session: any) => session.session_id === activeSessionId) || sessions[0];
+    if (!targetSession) throw new Error("Create a study session before dropping a reference.");
+
+    const contentWithDate = addDateHeaderIfNeeded(targetSession.content || "");
+    const updatedContent = contentWithDate + renderVerseDropHtml(versePayload);
+    await updateSession(targetSession.session_id, targetSession.title, updatedContent);
+    setStudySessionsList(sessions.map((session: any) =>
+      session.session_id === targetSession.session_id
+        ? { ...session, content: updatedContent, updated_at: new Date().toISOString() }
+        : session
+    ));
+    window.dispatchEvent(new CustomEvent("rhelo-session-updated", {
+      detail: { sessionId: targetSession.session_id },
+    }));
+    setActiveView("sessions");
+  };
+
+  useEffect(() => {
+    const handleEnd = (event: Event) => {
+      const detail = (event as CustomEvent).detail;
+      if (detail.validTarget && detail.payload) {
+        void saveDroppedPayload(detail.payload).catch((error) => {
+          alert(`The reference could not be saved: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      setDraggedVerse(null);
+    };
+    const handleCancel = () => {
+      setDraggedVerse(null);
+    };
+    window.addEventListener(POINTER_DRAG_END_EVENT, handleEnd);
+    window.addEventListener(POINTER_DRAG_CANCEL_EVENT, handleCancel);
+    return () => {
+      window.removeEventListener(POINTER_DRAG_END_EVENT, handleEnd);
+      window.removeEventListener(POINTER_DRAG_CANCEL_EVENT, handleCancel);
+    };
+  }, [activeSessionId]);
 
   const startRecording = async () => {
     const isTauri = typeof window !== "undefined" && (window as any).__TAURI_INTERNALS__ !== undefined;
@@ -368,7 +470,7 @@ export default function Home() {
   };
 
   return (
-    <div className="flex h-[100dvh] w-screen overflow-hidden bg-slate-50 relative">
+    <div data-rhelo-app-root className="app-shell relative flex w-full min-w-0 max-w-full overflow-hidden bg-slate-50">
       {/* CommandCenter Keyboard-Activated Command Launcher */}
       <CommandCenter
         onNavigate={handleNavigate}
@@ -381,15 +483,7 @@ export default function Home() {
       
       {/* Main Panel Viewport */}
       <main className="min-w-0 flex-1 overflow-hidden pb-[calc(4.75rem+env(safe-area-inset-bottom))] max-xl:pt-16 md:pb-0">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={activeView}
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -12 }}
-            transition={{ duration: 0.2 }}
-            className="h-full"
-          >
+        <div key={activeView} data-rhelo-view={activeView} className="h-full w-full min-w-0 animate-[rhelo-view-in_140ms_ease-out]">
             <DiagnosticErrorBoundary key={activeView}>
               <AppViewRouter
                 activeView={activeView}
@@ -405,8 +499,7 @@ export default function Home() {
                 onNavigate={handleNavigate}
               />
             </DiagnosticErrorBoundary>
-          </motion.div>
-        </AnimatePresence>
+        </div>
       </main>
 
       {/* --- FLOATING WORKSPACE OVERLAYS --- */}
@@ -443,6 +536,8 @@ export default function Home() {
       {/* 2. Magnetic Drop Zone overlay — always mounted, visibility toggled via CSS
          to prevent WebKit's dragend from unmounting the target before onDrop fires */}
       <motion.div
+        ref={dropZoneRef}
+        data-rhelo-drop-zone="session"
         initial={{ opacity: 0, scale: 0.8, y: 50 }}
         animate={
           draggedVerse
@@ -450,7 +545,7 @@ export default function Home() {
             : { opacity: 0, scale: 0.8, y: 50, pointerEvents: "none" as const }
         }
         transition={{ type: "spring", stiffness: 400, damping: 30 }}
-        className="fixed bottom-6 right-6 z-[2000] p-5 rounded-2xl border-2 border-dashed border-blue-400 bg-white/95 backdrop-blur-md shadow-2xl flex flex-col items-center justify-center gap-2"
+        className="rhelo-session-drop-zone fixed bottom-[calc(1.5rem+env(safe-area-inset-bottom))] right-6 p-5 rounded-2xl border-2 border-dashed border-blue-400 bg-white/95 backdrop-blur-md shadow-2xl flex flex-col items-center justify-center gap-2"
         onDragEnter={(e) => { e.preventDefault(); e.stopPropagation(); console.log("[DRAG-TRACE] onDragEnter fired!"); }}
         onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); }}
         onDragLeave={() => console.log("[DRAG-TRACE] onDragLeave fired!")}
@@ -462,29 +557,7 @@ export default function Home() {
           console.log("[DRAG-DEBUG] e.dataTransfer types:", e.dataTransfer?.types);
           console.log("[DRAG-DEBUG] Result of readVerseDragPayload:", readVerseDragPayload(e.dataTransfer));
           console.log("[DRAG-DEBUG] Current draggedVerse state:", draggedVerse);
-          if (versePayload) {
-            try {
-              const sessionsResponse = await fetchSessions();
-              const sessions = sessionsResponse.sessions || [];
-              const targetSession = sessions.find((session: any) => session.session_id === activeSessionId) || sessions[0];
-              if (!targetSession) throw new Error("Create a study session before dropping a reference.");
-
-              const contentWithDate = addDateHeaderIfNeeded(targetSession.content || "");
-              const updatedContent = contentWithDate + renderVerseDropHtml(versePayload);
-              await updateSession(targetSession.session_id, targetSession.title, updatedContent);
-              setStudySessionsList(sessions.map((session: any) =>
-                session.session_id === targetSession.session_id
-                  ? { ...session, content: updatedContent, updated_at: new Date().toISOString() }
-                  : session
-              ));
-
-              window.dispatchEvent(new CustomEvent("rhelo-session-updated"));
-              setActiveView("sessions");
-            } catch (err) {
-              const msg = `[RHELO-DROP-DEBUG] ${err instanceof Error ? err.stack || err.message : String(err)}`;
-              console.error(msg);
-            }
-          }
+          if (versePayload) await saveDroppedPayload(versePayload);
           setDraggedVerse(null);
         }}
       >

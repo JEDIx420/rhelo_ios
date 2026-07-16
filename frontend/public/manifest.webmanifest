@@ -1,0 +1,23 @@
+{
+  "name": "Rhelo",
+  "short_name": "Rhelo",
+  "description": "A local-first Bible study engine.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#eaf3ff",
+  "theme_color": "#4c7fc8",
+  "icons": [
+    {
+      "src": "/rhelo-app-icon-1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/rhelo-app-icon-1024.png",
+      "sizes": "1024x1024",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

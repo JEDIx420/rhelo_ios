@@ -6,6 +6,8 @@ import { Clock, Navigation, Calendar, Loader2, BookOpen } from "lucide-react";
 import { fetchTimeline } from "@/lib/api";
 import { getBookName } from "@/lib/books";
 import { setGlassDragImage } from "@/lib/drag";
+import { beginPointerDrag, endPointerDrag, movePointerDrag } from "@/lib/pointerDrag";
+import HeaderActions from "@/components/HeaderActions";
 
 interface TimelineEvent {
   event_id: string;
@@ -99,6 +101,14 @@ export default function TimelineView({ onNavigate, onViewChange }: TimelineViewP
     window.dispatchEvent(dragEvent);
   };
 
+  const pointerPayload = (title: string, year: number, location: string, description: string) => ({
+    verseId: `[EVENT] ${title}`,
+    translations: [{
+      label: "Timeline",
+      text: `${title} (${year})${location ? ` - ${location}` : ""} - ${description}`,
+    }],
+  });
+
   const handleGoToReference = (verseId: string) => {
     if (!verseId) return;
     const parts = verseId.split(".");
@@ -110,7 +120,7 @@ export default function TimelineView({ onNavigate, onViewChange }: TimelineViewP
     <div className="flex flex-col h-full overflow-hidden bg-slate-50">
       {/* Header */}
       <div
-        className="h-16 px-6 border-b border-slate-200 bg-white shrink-0 flex items-center justify-between shadow-sm"
+        className="min-h-16 px-4 py-2 sm:px-6 border-b border-slate-200 bg-white shrink-0 flex flex-wrap items-center gap-2 shadow-sm"
       >
         <div className="flex items-center gap-2.5">
           <Clock size={20} className="text-blue-600" />
@@ -118,9 +128,11 @@ export default function TimelineView({ onNavigate, onViewChange }: TimelineViewP
             Chronological Timeline
           </h2>
         </div>
-        <div className="text-base px-3.5 py-1.5 rounded-xl bg-blue-50 text-blue-600 font-semibold border border-blue-200/50 font-sans">
-          History Range: 2000 BC &mdash; AD 100
-        </div>
+        <HeaderActions>
+          <div className="text-sm sm:text-base px-3.5 py-1.5 rounded-xl bg-blue-50 text-blue-600 font-semibold border border-blue-200/50 font-sans">
+            History Range: 2000 BC &mdash; AD 100
+          </div>
+        </HeaderActions>
       </div>
 
       {loading ? (
@@ -155,11 +167,17 @@ export default function TimelineView({ onNavigate, onViewChange }: TimelineViewP
                       draggable
                       onDragStart={(e) => handleDragStart(e, item.title, item.year, item.location, item.description)}
                       onDragEnd={handleDragEnd}
+                      onPointerDown={(event) => beginPointerDrag(event, {
+                        payload: pointerPayload(item.title, item.year, item.location, item.description),
+                        label: item.title,
+                      })}
+                      onPointerMove={movePointerDrag}
+                      onPointerUp={endPointerDrag}
                       onClick={() => {
                         setScrubYear(item.year);
                         setSelectedEventId(item.event_id);
                       }}
-                      className="flex flex-col items-center cursor-grab active:cursor-grabbing group relative w-36"
+                      className="pointer-drag-source flex flex-col items-center cursor-grab active:cursor-grabbing group relative w-36"
                     >
                       {/* Timeline Dot Indicator */}
                       <motion.div 
@@ -271,11 +289,17 @@ export default function TimelineView({ onNavigate, onViewChange }: TimelineViewP
                       draggable
                       onDragStart={(e) => handleDragStart(e, item.title, item.year, item.location, item.description)}
                       onDragEnd={handleDragEnd}
+                      onPointerDown={(event) => beginPointerDrag(event, {
+                        payload: pointerPayload(item.title, item.year, item.location, item.description),
+                        label: item.title,
+                      })}
+                      onPointerMove={movePointerDrag}
+                      onPointerUp={endPointerDrag}
                       onClick={() => {
                         setScrubYear(item.year);
                         setSelectedEventId(item.event_id);
                       }}
-                      className="w-full text-left p-4.5 rounded-2xl border transition-all flex items-start gap-4 cursor-grab active:cursor-grabbing hover:bg-slate-50/50"
+                      className="pointer-drag-source w-full text-left p-4.5 rounded-2xl border transition-all flex items-start gap-4 cursor-grab active:cursor-grabbing hover:bg-slate-50/50"
                       style={{
                         background: isClosest ? "rgba(37, 99, 235, 0.04)" : "transparent",
                         borderColor: isClosest ? "rgba(37, 99, 235, 0.2)" : "rgba(15, 23, 42, 0.05)",

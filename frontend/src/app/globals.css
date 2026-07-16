@@ -8,6 +8,20 @@
 }
 
 :root {
+  --app-height: 100dvh;
+  --layer-base: 0;
+  --layer-sticky: 100;
+  --layer-map: 200;
+  --layer-map-controls: 300;
+  --layer-popover: 800;
+  --layer-panel: 1200;
+  --layer-global-control: 1600;
+  --layer-modal-backdrop: 2000;
+  --layer-modal: 2010;
+  --layer-drag: 2500;
+  --layer-toast: 3000;
+  --global-control-top: calc(env(safe-area-inset-top) + 1rem);
+  --global-control-right: max(1rem, env(safe-area-inset-right));
   /* Light Mode Exegesis Theme - Crisp white base with blue accents */
   --bg-base: #f8fafc;
   --bg-surface: #ffffff;
@@ -43,6 +57,9 @@
     height: 100%;
     overflow: hidden;
     overscroll-behavior: none;
+    touch-action: manipulation;
+    width: 100%;
+    max-width: 100%;
   }
 
   body {
@@ -55,6 +72,9 @@
     -webkit-tap-highlight-color: transparent;
     overflow: hidden;
     overscroll-behavior: none;
+    touch-action: manipulation;
+    width: 100%;
+    max-width: 100%;
   }
 
   p, article, li {
@@ -74,9 +94,96 @@
     @apply bg-white border border-slate-300 rounded-lg px-4 py-2.5 text-base text-slate-900 outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all;
   }
 
+  [contenteditable="true"] {
+    font-size: max(1rem, 16px);
+  }
+
   button {
     @apply font-sans;
     touch-action: manipulation;
+  }
+}
+
+.app-shell {
+  height: var(--app-height);
+  min-height: var(--app-height);
+  width: 100%;
+  max-width: 100%;
+  touch-action: manipulation;
+}
+
+.touch-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+.pointer-drag-source {
+  touch-action: pan-y;
+  -webkit-user-drag: none;
+}
+
+.pointer-drag-source.is-pointer-dragging {
+  touch-action: none;
+}
+
+.rhelo-pointer-drag-preview {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--layer-drag);
+  max-width: 14rem;
+  border: 1px solid #bfdbfe;
+  border-radius: 0.75rem;
+  background: rgba(255, 255, 255, 0.98);
+  padding: 0.75rem 1rem;
+  color: #1d4ed8;
+  font-size: 0.875rem;
+  font-weight: 700;
+  box-shadow: 0 18px 45px rgba(15, 23, 42, 0.24);
+  pointer-events: none;
+  touch-action: none;
+  will-change: transform;
+}
+
+.rhelo-drag-active,
+.rhelo-drag-active * {
+  -webkit-touch-callout: none !important;
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+.rhelo-session-drop-zone {
+  z-index: var(--layer-panel);
+}
+
+.rhelo-session-drop-zone.is-pointer-drag-over {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 4px #bfdbfe, 0 25px 50px -12px rgba(15, 23, 42, 0.3);
+  transform: scale(1.04);
+}
+
+.genealogy-surface {
+  touch-action: none;
+}
+
+.global-modal-backdrop {
+  z-index: var(--layer-modal-backdrop);
+}
+
+.global-modal-content {
+  z-index: var(--layer-modal);
+}
+
+@keyframes rhelo-view-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (hover: none) and (pointer: coarse) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
   }
 }
 

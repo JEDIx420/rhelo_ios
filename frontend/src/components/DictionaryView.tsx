@@ -2,20 +2,48 @@
 
 import { useState, useRef, useEffect } from "react";
 import { motion } from "framer-motion";
-import { Search, Loader2, BookMarked, BookOpen, Volume2 } from "lucide-react";
-import { searchLexicon, searchTopics } from "@/lib/api";
+import { Search, Loader2, BookMarked, BookOpen, Volume2, X } from "lucide-react";
+import {
+  searchLexicon,
+  searchTopics,
+  type DictionaryEntry,
+  type DictionarySelectionContext,
+  type LexiconEntry,
+  type TopicEntry,
+} from "@/lib/api";
 import { setGlassDragImage } from "@/lib/drag";
 import { invokeSpeech } from "@/lib/speech";
+import { beginPointerDrag, endPointerDrag, movePointerDrag } from "@/lib/pointerDrag";
+import StudyPane from "./StudyPane";
+import HeaderActions from "@/components/HeaderActions";
 
-export default function DictionaryView() {
+interface DictionaryViewProps {
+  onNavigate?: (book: string, chapter: number, verse?: number) => void;
+  onViewChange?: (view: string) => void;
+}
+
+type WithoutContextId<T> = T extends unknown ? Omit<T, "contextId"> : never;
+type DictionarySelectionInput = WithoutContextId<DictionarySelectionContext>;
+
+export default function DictionaryView({ onNavigate, onViewChange }: DictionaryViewProps) {
   const [query, setQuery] = useState("");
-  const [lexiconResults, setLexiconResults] = useState<Record<string, string>[]>([]);
-  const [dictionaryResults, setDictionaryResults] = useState<Record<string, string>[]>([]);
-  const [topicResults, setTopicResults] = useState<Record<string, string>[]>([]);
+  const [lexiconResults, setLexiconResults] = useState<LexiconEntry[]>([]);
+  const [dictionaryResults, setDictionaryResults] = useState<DictionaryEntry[]>([]);
+  const [topicResults, setTopicResults] = useState<TopicEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [searched, setSearched] = useState(false);
   const [speakingKey, setSpeakingKey] = useState<string | null>(null);
+  const [expandedDefinitions, setExpandedDefinitions] = useState<Set<string>>(() => new Set());
+  const [selectedContext, setSelectedContext] = useState<DictionarySelectionContext | null>(null);
   const speakTimerRef = useRef<any>(null);
+  const contextIdRef = useRef(0);
+
+  const selectContext = (
+    context: DictionarySelectionInput,
+  ) => {
+    contextIdRef.current += 1;
+    setSelectedContext({ ...context, contextId: contextIdRef.current } as DictionarySelectionContext);
+  };
 
   useEffect(() => {
     return () => {
@@ -64,11 +92,21 @@ export default function DictionaryView() {
     window.dispatchEvent(dragEvent);
   };
 
+  const toggleDefinition = (key: string) => {
+    setExpandedDefinitions((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!query.trim()) return;
     setLoading(true);
     setSearched(true);
+    setSelectedContext(null);
     try {
       const [lexData, topicData] = await Promise.all([
         searchLexicon(query),
@@ -89,10 +127,11 @@ export default function DictionaryView() {
   return (
     <div className="flex flex-col h-full overflow-hidden bg-slate-50">
       {/* Header */}
-      <div className="h-16 px-6 border-b border-slate-200 bg-white shrink-0 flex items-center justify-between shadow-sm">
+      <div className="min-h-16 px-4 py-2 sm:px-6 border-b border-slate-200 bg-white shrink-0 flex flex-wrap items-center gap-2 shadow-sm">
         <h2 className="text-xl font-bold text-slate-900 font-sans">
           Dictionary & Lexicon
         </h2>
+        <HeaderActions />
       </div>
 
       {/* Dictionary Query Area */}
@@ -120,8 +159,9 @@ export default function DictionaryView() {
         </form>
       </div>
 
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
       {/* Results Viewport */}
-      <div className="flex-1 overflow-y-auto p-8 relative">
+      <div className="relative min-h-0 min-w-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
         <div className="absolute top-1/3 left-1/3 w-80 h-80 rounded-full bg-purple-500/5 blur-[120px] pointer-events-none" />
 
         {loading && (
@@ -159,7 +199,24 @@ export default function DictionaryView() {
                       draggable
                       onDragStart={(e) => handleDragStart(e as any, r.lemma, r.definition, `Strong's ${r.strongs_id}`)}
                       onDragEnd={handleDragEnd}
-                      className="p-6 rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:border-purple-300 cursor-grab active:cursor-grabbing"
+                      onPointerDown={(event) => beginPointerDrag(event as any, {
+                        payload: { verseId: `[DICT] ${r.lemma}`, translations: [{ label: `Strong's ${r.strongs_id}`, text: r.definition }] },
+                        label: r.lemma,
+                      })}
+                      onPointerMove={(event) => movePointerDrag(event as any)}
+                      onPointerUp={(event) => {
+                        const outcome = endPointerDrag(event as any);
+                        if (outcome === "tap") selectContext({
+                          kind: "strong",
+                          selectedResultId: r.strongs_id,
+                          strongNumber: r.strongs_id,
+                          language: r.strongs_id.toUpperCase().startsWith("G") ? "el" : "he",
+                          lemma: r.lemma,
+                          definition: r.definition,
+                          source: `Strong's ${r.strongs_id}`,
+                        });
+                      }}
+                      className="pointer-drag-source p-6 rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:border-purple-300 cursor-grab active:cursor-grabbing"
                     >
                       <div className="flex items-center justify-between mb-3">
                         <div className="flex items-center gap-2.5">
@@ -169,7 +226,9 @@ export default function DictionaryView() {
                           <span className="text-base font-bold text-slate-900 font-sans">{r.lemma}</span>
                         </div>
                         <button
-                          onClick={() => {
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
                             const isGreek = r.strongs_id?.toUpperCase().startsWith("G");
                             const lang = isGreek ? "el" : "he";
                             handleSpeakText(r.lemma, lang, `${r.strongs_id}-${i}`);
@@ -199,22 +258,58 @@ export default function DictionaryView() {
                   <BookMarked size={16} /> Easton&apos;s & Smith&apos;s Dictionaries ({dictionaryResults.length})
                 </h3>
                 <div className="space-y-4">
-                  {dictionaryResults.map((r, i) => (
+                  {dictionaryResults.map((r, i) => {
+                    const definitionKey = `dictionary-${i}-${r.name}`;
+                    const expanded = expandedDefinitions.has(definitionKey);
+                    return (
                     <motion.div
-                      key={i}
+                      key={`${r.slug}-${r.source}-${i}`}
                       initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
                       draggable
-                      onDragStart={(e) => handleDragStart(e as any, r.name, r.definition_text, "Easton/Smith Dictionary")}
+                      onDragStart={(e) => handleDragStart(e as any, r.name, r.definition_text, r.source || "Dictionary")}
                       onDragEnd={handleDragEnd}
-                      className="p-6 rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:border-sky-300 cursor-grab active:cursor-grabbing"
+                      onPointerDown={(event) => beginPointerDrag(event as any, {
+                        payload: { verseId: `[DICT] ${r.name}`, translations: [{ label: r.source || "Dictionary", text: r.definition_text }] },
+                        label: r.name,
+                      })}
+                      onPointerMove={(event) => movePointerDrag(event as any)}
+                      onPointerUp={(event) => {
+                        const outcome = endPointerDrag(event as any);
+                        if (outcome === "tap") selectContext({
+                          kind: "dictionary",
+                          selectedResultId: `${r.slug}:${r.source}`,
+                          entryId: r.slug,
+                          headword: r.name,
+                          definition: r.definition_text,
+                          source: r.source || "Dictionary",
+                        });
+                      }}
+                      className="pointer-drag-source p-6 rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:border-sky-300"
                     >
-                      <div className="font-bold text-base text-slate-950 mb-2 font-sans">{r.name}</div>
-                      <p className="text-[17px] leading-relaxed text-slate-700 bg-slate-50 p-5 rounded-xl border border-slate-200 font-prose line-clamp-4 hover:line-clamp-none transition-all duration-300">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="font-bold text-base text-slate-950 mb-2 font-sans">{r.name}</div>
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{r.source}</span>
+                      </div>
+                      <p className={`text-[17px] leading-relaxed text-slate-700 bg-slate-50 p-5 rounded-xl border border-slate-200 font-prose whitespace-pre-line ${expanded ? "touch-scroll max-h-[55dvh] overflow-y-auto select-text" : "line-clamp-4"}`}>
                         {r.definition_text}
                       </p>
+                      {r.definition_text.length > 260 && (
+                        <button
+                          type="button"
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            toggleDefinition(definitionKey);
+                          }}
+                          className="mt-3 min-h-11 text-sm font-bold text-sky-700"
+                        >
+                          {expanded ? "Show less" : "Show more"}
+                        </button>
+                      )}
                     </motion.div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -234,7 +329,23 @@ export default function DictionaryView() {
                       draggable
                       onDragStart={(e) => handleDragStart(e as any, r.subject, r.entry, "Nave's Topical Index")}
                       onDragEnd={handleDragEnd}
-                      className="p-6 rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:border-blue-300 cursor-grab active:cursor-grabbing"
+                      onPointerDown={(event) => beginPointerDrag(event as any, {
+                        payload: { verseId: `[TOPIC] ${r.subject}`, translations: [{ label: "Nave's Topical Index", text: r.entry }] },
+                        label: r.subject,
+                      })}
+                      onPointerMove={(event) => movePointerDrag(event as any)}
+                      onPointerUp={(event) => {
+                        const outcome = endPointerDrag(event as any);
+                        if (outcome === "tap") selectContext({
+                          kind: "topic",
+                          selectedResultId: `naves:${r.subject}:${i}`,
+                          topicId: r.subject,
+                          headword: r.subject,
+                          definition: r.entry,
+                          source: "Nave's Topical Index",
+                        });
+                      }}
+                      className="pointer-drag-source p-6 rounded-xl border border-slate-200 bg-white shadow-sm transition-all hover:border-blue-300 cursor-grab active:cursor-grabbing"
                     >
                       <div className="font-bold text-base text-blue-600 mb-2 font-sans">{r.subject}</div>
                       <p className="text-[17px] leading-relaxed text-slate-700 bg-slate-50 p-5 rounded-xl border border-slate-200 font-prose italic">
@@ -253,6 +364,28 @@ export default function DictionaryView() {
             )}
           </div>
         )}
+      </div>
+      {selectedContext && (
+        <aside className="min-h-[42%] min-w-0 shrink-0 border-t border-slate-200 bg-white lg:h-full lg:w-[44%] lg:max-w-[580px] lg:border-l lg:border-t-0">
+          <div className="flex h-12 items-center justify-between border-b border-slate-200 px-4">
+            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Study Pane</span>
+            <button type="button" onClick={() => setSelectedContext(null)} className="flex min-h-10 min-w-10 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100" aria-label="Close study pane">
+              <X size={17} />
+            </button>
+          </div>
+          <div className="h-[calc(100%-3rem)] min-h-0">
+            <StudyPane
+              dictionaryContext={selectedContext}
+              initialTab={selectedContext.kind === "strong" ? "lexicon" : "verse"}
+              onVerseClick={(verseId) => {
+                const [bookCode, chapterNumber, verseNumber] = verseId.split(".");
+                onNavigate?.(bookCode, Number(chapterNumber), Number(verseNumber));
+                onViewChange?.("read");
+              }}
+            />
+          </div>
+        </aside>
+      )}
       </div>
     </div>
   );

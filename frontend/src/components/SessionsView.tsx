@@ -36,9 +36,10 @@ import {
   updateSession, 
   deleteSession, 
   searchSessions, 
-  generateSessionPDF 
+  saveSessionPDF
 } from "@/lib/api";
 import { readVerseDragPayload, renderVerseDropHtml } from "@/lib/verseDrop";
+import HeaderActions from "@/components/HeaderActions";
 
 interface Session {
   session_id: string;
@@ -320,36 +321,13 @@ export default function SessionsView() {
     setExporting(true);
     try {
       const htmlContent = editor.getHTML();
-      const bytes = await generateSessionPDF(titleInput, htmlContent);
-      const pdfBuffer = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      ) as ArrayBuffer;
-      const blob = new Blob([pdfBuffer], { type: "application/pdf" });
-      const filename = `${titleInput.trim() || "session"}.pdf`;
-
-      if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-        const [{ save }, { writeFile }] = await Promise.all([
-          import("@tauri-apps/plugin-dialog"),
-          import("@tauri-apps/plugin-fs"),
-        ]);
-        const path = await save({
-          defaultPath: filename,
-          filters: [{ name: "PDF Document", extensions: ["pdf"] }],
-        });
-        if (path) await writeFile(path, new Uint8Array(pdfBuffer));
-      } else {
-        const objectUrl = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.href = objectUrl;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+      const result = await saveSessionPDF(titleInput, htmlContent);
+      if (!result.cancelled && result.bytes_written === 0) {
+        throw new Error("The PDF destination was created but no content was written.");
       }
     } catch (err) {
       console.error(err);
+      alert(`The PDF could not be exported: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setExporting(false);
     }
@@ -471,7 +449,7 @@ export default function SessionsView() {
         {selectedSession ? (
           <>
             {/* Editor Action Header */}
-            <div className="h-16 px-6 border-b border-slate-200 flex items-center justify-between shrink-0 bg-slate-50/30">
+            <div className="min-h-16 px-4 py-2 sm:px-6 border-b border-slate-200 flex flex-wrap items-center gap-2 shrink-0 bg-slate-50/30">
               <input
                 type="text"
                 value={titleInput}
@@ -480,11 +458,11 @@ export default function SessionsView() {
                   titleInputRef.current = e.target.value;
                   if (editor) triggerAutoSave(editor.getHTML());
                 }}
-                className="font-bold text-lg text-slate-800 border-none outline-none bg-transparent focus:ring-0 w-2/3 font-sans"
+                className="min-w-[12rem] flex-1 font-bold text-lg text-slate-800 border-none outline-none bg-transparent focus:ring-0 font-sans"
                 placeholder="Session Title"
               />
 
-              <div className="flex items-center gap-2">
+              <HeaderActions>
                 <button
                   onClick={handleManualSave}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 text-sm font-semibold cursor-pointer transition-colors font-sans"
@@ -519,7 +497,7 @@ export default function SessionsView() {
                     </>
                   )}
                 </button>
-              </div>
+              </HeaderActions>
             </div>
 
             {/* Formatting Toolbar */}

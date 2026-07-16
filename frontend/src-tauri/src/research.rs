@@ -4,7 +4,11 @@ use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use tauri::Manager;
+#[cfg(not(target_os = "ios"))]
+use tauri_plugin_dialog::DialogExt;
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 const OLD_TESTAMENT: &[&str] = &[
@@ -175,7 +179,9 @@ struct LexiconEntry {
 
 #[derive(Serialize)]
 struct DictionaryEntry {
+    slug: String,
     name: String,
+    source: String,
     definition_text: String,
 }
 
@@ -197,17 +203,224 @@ pub(crate) struct LexiconLookupResponse {
     dictionary: Vec<DictionaryEntry>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct DictionaryReference {
+    id: String,
+    book: String,
+    chapter: i64,
+    verse: i64,
+    text_en: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct DictionaryStudyContext {
+    references: Vec<DictionaryReference>,
+}
+
+#[tauri::command]
+pub(crate) fn lookup_dictionary_study_context(
+    slug: Option<String>,
+    strong_number: Option<String>,
+    topic_subject: Option<String>,
+    translation_code: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<DictionaryStudyContext, String> {
+    let translation_code = normalize_english_translation(translation_code.as_deref());
+    let connection = open_database(&database_path(&state)?)?;
+
+    if let Some(strong_number) = strong_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let references = query_occurrences(&connection, strong_number, translation_code)?
+            .into_iter()
+            .map(|occurrence| DictionaryReference {
+                id: occurrence.id,
+                book: occurrence.book,
+                chapter: occurrence.chapter,
+                verse: occurrence.verse,
+                text_en: occurrence.text_en,
+            })
+            .collect();
+        return Ok(DictionaryStudyContext { references });
+    }
+
+    if let Some(topic_subject) = topic_subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return lookup_topic_study_context(&connection, topic_subject, translation_code);
+    }
+
+    let slug = slug.as_deref().map(str::trim).unwrap_or_default();
+    if slug.is_empty() {
+        return Ok(DictionaryStudyContext {
+            references: Vec::new(),
+        });
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT v.id, v.book, v.chapter, v.verse, COALESCE(et.text, v.text_en)
+             FROM dictionary_scripture_refs r
+             JOIN verses v ON v.id = r.verse_id
+             LEFT JOIN verse_translations et
+               ON et.verse_id = v.id AND et.translation_code = ?2
+             WHERE r.entry_slug = ?1
+             ORDER BY v.rowid
+             LIMIT 100",
+        )
+        .map_err(|error| format!("Failed to prepare dictionary reference lookup: {error}"))?;
+    let references = statement
+        .query_map(params![slug, translation_code], |row| {
+            Ok(DictionaryReference {
+                id: row.get(0)?,
+                book: row.get(1)?,
+                chapter: row.get(2)?,
+                verse: row.get(3)?,
+                text_en: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            })
+        })
+        .map_err(|error| format!("Failed to look up dictionary references: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to decode dictionary references: {error}"))?;
+    Ok(DictionaryStudyContext { references })
+}
+
+fn lookup_topic_study_context(
+    connection: &rusqlite::Connection,
+    subject: &str,
+    translation_code: &str,
+) -> Result<DictionaryStudyContext, String> {
+    let mut topic_statement = connection
+        .prepare("SELECT entry FROM naves_topical_dictionary WHERE subject = ?1 ORDER BY id")
+        .map_err(|error| format!("Failed to prepare Nave's topic lookup: {error}"))?;
+    let entries = topic_statement
+        .query_map([subject], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Failed to look up Nave's topic '{subject}': {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to decode Nave's topic '{subject}': {error}"))?;
+
+    let citation_pattern =
+        Regex::new(r"\b([1-3]?[A-Z]{2,3})\s+(\d+)(?::(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*))?")
+            .expect("the Nave's citation pattern is valid");
+    let mut verse_ids = BTreeSet::new();
+    for entry in entries {
+        for captures in citation_pattern.captures_iter(&entry) {
+            let book = captures
+                .get(1)
+                .map(|value| value.as_str())
+                .unwrap_or_default();
+            let chapter = captures
+                .get(2)
+                .and_then(|value| value.as_str().parse::<i64>().ok())
+                .unwrap_or_default();
+            if book.is_empty() || chapter < 1 {
+                continue;
+            }
+            if let Some(verses) = captures.get(3) {
+                for part in verses.as_str().split(',') {
+                    let mut bounds = part
+                        .split('-')
+                        .filter_map(|value| value.parse::<i64>().ok());
+                    let start = bounds.next().unwrap_or_default();
+                    let end = bounds.next().unwrap_or(start);
+                    for verse in start..=end.min(start + 50) {
+                        if verse > 0 {
+                            verse_ids.insert(format!("{book}.{chapter}.{verse}"));
+                        }
+                    }
+                }
+            } else {
+                let mut chapter_statement = connection
+                    .prepare(
+                        "SELECT id FROM verses WHERE book = ?1 AND chapter = ?2 ORDER BY verse",
+                    )
+                    .map_err(|error| format!("Failed to prepare Nave's chapter lookup: {error}"))?;
+                let chapter_ids = chapter_statement
+                    .query_map(params![book, chapter], |row| row.get::<_, String>(0))
+                    .map_err(|error| format!("Failed to read Nave's chapter citation: {error}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| {
+                        format!("Failed to decode Nave's chapter citation: {error}")
+                    })?;
+                verse_ids.extend(chapter_ids);
+            }
+            if verse_ids.len() >= 100 {
+                break;
+            }
+        }
+        if verse_ids.len() >= 100 {
+            break;
+        }
+    }
+
+    let mut references = Vec::new();
+    let mut verse_statement = connection
+        .prepare(
+            "SELECT v.id, v.book, v.chapter, v.verse, COALESCE(et.text, v.text_en)
+             FROM verses v
+             LEFT JOIN verse_translations et
+               ON et.verse_id = v.id AND et.translation_code = ?2
+             WHERE v.id = ?1",
+        )
+        .map_err(|error| format!("Failed to prepare Nave's reference lookup: {error}"))?;
+    for verse_id in verse_ids.into_iter().take(100) {
+        if let Some(reference) = verse_statement
+            .query_row(params![verse_id, translation_code], |row| {
+                Ok(DictionaryReference {
+                    id: row.get(0)?,
+                    book: row.get(1)?,
+                    chapter: row.get(2)?,
+                    verse: row.get(3)?,
+                    text_en: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                })
+            })
+            .optional()
+            .map_err(|error| format!("Failed to read Nave's reference: {error}"))?
+        {
+            references.push(reference);
+        }
+    }
+    Ok(DictionaryStudyContext { references })
+}
+
 fn query_occurrences(
     connection: &rusqlite::Connection,
     word: &str,
     translation_code: &str,
 ) -> Result<Vec<LexiconOccurrence>, String> {
+    let exact_strong = {
+        let upper = word.to_ascii_uppercase();
+        upper.len() > 1
+            && matches!(upper.as_bytes()[0], b'H' | b'G')
+            && upper[1..]
+                .chars()
+                .all(|character| character.is_ascii_digit())
+    };
+    let occurrence_word = if exact_strong {
+        connection
+            .query_row(
+                "SELECT lemma FROM lexicon_fts WHERE upper(strongs_id) = upper(?1) LIMIT 1",
+                [word],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("Failed to resolve Strong's identifier '{word}': {error}"))?
+            .unwrap_or_default()
+    } else {
+        word.to_string()
+    };
+    if occurrence_word.is_empty() {
+        return Ok(Vec::new());
+    }
     let select = "SELECT v.id, v.book, v.chapter, v.verse,
                          COALESCE(et.text, v.text_en), v.text_original
                   FROM verses v
                   LEFT JOIN verse_translations et
                     ON et.verse_id = v.id AND et.translation_code = ?1";
-    let morphology_pattern = format!("%\"lemma\": \"{word}\"%");
+    let morphology_pattern = format!("%\"lemma\": \"{occurrence_word}\"%");
     let mut morphology_statement = connection
         .prepare(&format!("{select} WHERE v.morphology LIKE ?2 LIMIT 20"))
         .map_err(|error| format!("Failed to prepare the occurrence query: {error}"))?;
@@ -228,7 +441,7 @@ fn query_occurrences(
         .map_err(|error| format!("Failed to decode morphology occurrences: {error}"))?;
 
     if occurrences.is_empty() {
-        let original_pattern = format!("%{word}%");
+        let original_pattern = format!("%{occurrence_word}%");
         let mut original_statement = connection
             .prepare(&format!("{select} WHERE v.text_original LIKE ?2 LIMIT 20"))
             .map_err(|error| format!("Failed to prepare the original-text query: {error}"))?;
@@ -237,6 +450,32 @@ fn query_occurrences(
             .map_err(|error| format!("Failed to find original-text occurrences: {error}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| format!("Failed to decode original-text occurrences: {error}"))?;
+    }
+
+    if exact_strong && occurrences.is_empty() {
+        let normalized_lemma = normalize_lexicon_text(&occurrence_word);
+        let mut scan_statement = connection
+            .prepare(&format!("{select} WHERE v.text_original != ''"))
+            .map_err(|error| format!("Failed to prepare normalized Strong's scan: {error}"))?;
+        let candidates = scan_statement
+            .query_map([translation_code], decode)
+            .map_err(|error| format!("Failed to scan Strong's occurrences: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to decode Strong's occurrences: {error}"))?;
+        occurrences = candidates
+            .into_iter()
+            .filter(|occurrence| {
+                occurrence
+                    .text_original
+                    .split_whitespace()
+                    .map(normalize_lexicon_text)
+                    .any(|token| {
+                        token.trim_matches(|character: char| !character.is_alphanumeric())
+                            == normalized_lemma
+                    })
+            })
+            .take(20)
+            .collect();
     }
 
     Ok(occurrences)
@@ -256,6 +495,82 @@ fn normalize_lexicon_text(value: &str) -> String {
             ][..],
         )
         .to_string()
+}
+
+fn dictionary_rank(name: &str, query: &str) -> u8 {
+    let normalized_name = normalize_lexicon_text(name);
+    let normalized_query = normalize_lexicon_text(query);
+    if name.trim().eq_ignore_ascii_case(query.trim()) {
+        0
+    } else if normalized_name == normalized_query {
+        1
+    } else if normalized_name.starts_with(&normalized_query) {
+        3
+    } else if normalized_name
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|token| token == normalized_query)
+    {
+        4
+    } else if normalized_name.contains(&normalized_query) {
+        5
+    } else {
+        7
+    }
+}
+
+fn search_dictionary(
+    connection: &rusqlite::Connection,
+    query: &str,
+) -> Result<Vec<DictionaryEntry>, String> {
+    let normalized_query = normalize_lexicon_text(query);
+    if normalized_query.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let prefix = format!("{normalized_query}%");
+    let substring = format!("%{normalized_query}%");
+    let fts_query = format!("\"{}\"", query.replace('"', "\"\""));
+    let mut statement = connection
+        .prepare(
+            "WITH matching_slugs AS (
+                SELECT slug FROM dictionary_entries
+                WHERE lower(trim(name)) = ?1 OR lower(name) LIKE ?2 OR lower(name) LIKE ?3
+                UNION
+                SELECT slug FROM dictionary_fts WHERE dictionary_fts MATCH ?4
+             )
+             SELECT e.slug, e.name, d.source, d.definition_text
+             FROM matching_slugs m
+             JOIN dictionary_entries e ON e.slug = m.slug
+             JOIN dictionary_definitions d ON d.entry_slug = e.slug",
+        )
+        .map_err(|error| format!("Failed to prepare ranked dictionary search: {error}"))?;
+    let mut entries = statement
+        .query_map(
+            params![normalized_query, prefix, substring, fts_query],
+            |row| {
+                Ok(DictionaryEntry {
+                    slug: row.get(0)?,
+                    name: row.get(1)?,
+                    source: row.get(2)?,
+                    definition_text: row.get(3)?,
+                })
+            },
+        )
+        .map_err(|error| format!("Dictionary search failed for '{query}': {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Failed to decode dictionary results: {error}"))?;
+
+    entries.sort_by(|left, right| {
+        dictionary_rank(&left.name, query)
+            .cmp(&dictionary_rank(&right.name, query))
+            .then_with(|| {
+                normalize_lexicon_text(&left.name).cmp(&normalize_lexicon_text(&right.name))
+            })
+            .then_with(|| left.source.cmp(&right.source))
+            .then_with(|| left.slug.cmp(&right.slug))
+    });
+    entries.truncate(30);
+    Ok(entries)
 }
 
 fn find_matching_strongs(
@@ -400,24 +715,7 @@ pub(crate) fn lookup_lexicon(
             .collect();
     }
 
-    let mut dictionary_statement = connection
-        .prepare(
-            "SELECT name, definition_text
-             FROM dictionary_fts
-             WHERE dictionary_fts MATCH ?1
-             LIMIT 30",
-        )
-        .map_err(|error| format!("Failed to prepare dictionary search: {error}"))?;
-    let dictionary = dictionary_statement
-        .query_map([word], |row| {
-            Ok(DictionaryEntry {
-                name: row.get(0)?,
-                definition_text: row.get(1)?,
-            })
-        })
-        .map_err(|error| format!("Dictionary search failed for '{word}': {error}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("Failed to decode dictionary results: {error}"))?;
+    let dictionary = search_dictionary(&connection, word)?;
     let occurrences = query_occurrences(&connection, word, translation_code)?;
 
     Ok(LexiconLookupResponse {
@@ -1557,11 +1855,49 @@ fn render_session_pdf(
     font_bytes: BTreeMap<PdfFontKind, Vec<u8>>,
 ) -> Result<Vec<u8>, String> {
     let mut document = printpdf::PdfDocument::new(title);
-    let mut font_warnings = Vec::new();
+    let used_characters = title
+        .chars()
+        .chain(content.chars())
+        .chain("RHELO · STUDY SESSIONrhelo 0123456789".chars())
+        .collect::<BTreeSet<_>>();
     let mut fonts = BTreeMap::new();
     for (kind, bytes) in font_bytes {
-        let parsed = printpdf::ParsedFont::from_bytes(&bytes, 0, &mut font_warnings)
-            .ok_or_else(|| format!("Failed to parse the bundled {kind:?} PDF font"))?;
+        let face = ttf_parser::Face::parse(&bytes, 0)
+            .map_err(|error| format!("Failed to parse the bundled {kind:?} PDF font: {error:?}"))?;
+        let mut codepoint_to_glyph = BTreeMap::new();
+        let mut glyph_widths = BTreeMap::new();
+        for character in &used_characters {
+            if let Some(glyph_id) = face.glyph_index(*character) {
+                codepoint_to_glyph.insert(*character as u32, glyph_id.0);
+                glyph_widths.insert(
+                    glyph_id.0,
+                    face.glyph_hor_advance(glyph_id)
+                        .unwrap_or_else(|| face.units_per_em() / 2),
+                );
+            }
+        }
+        if codepoint_to_glyph.is_empty() {
+            return Err(format!(
+                "The bundled {kind:?} PDF font contains none of the requested characters."
+            ));
+        }
+        let font_name = face
+            .names()
+            .into_iter()
+            .find(|name| name.name_id == ttf_parser::name_id::FULL_NAME)
+            .and_then(|name| name.to_string());
+        let units_per_em = face.units_per_em();
+        let ascent = face.ascender();
+        let descent = face.descender();
+        let parsed = printpdf::ParsedFont::with_glyph_data(
+            bytes,
+            0,
+            font_name,
+            codepoint_to_glyph,
+            glyph_widths,
+            units_per_em,
+            printpdf::FontMetrics { ascent, descent },
+        );
         fonts.insert(kind, document.add_font(&parsed));
     }
 
@@ -1647,9 +1983,231 @@ pub(crate) fn generate_session_pdf(
     render_session_pdf(safe_title, &content, fonts)
 }
 
+#[derive(Serialize)]
+pub(crate) struct SavedPdf {
+    cancelled: bool,
+    bytes_written: u64,
+    path: Option<String>,
+    generated_bytes: usize,
+    source_file_size: u64,
+    presentation: String,
+}
+
+fn write_verified_pdf(path: &Path, bytes: &[u8]) -> Result<u64, String> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("Failed to create PDF at {:?}: {error}", path))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("Failed to write PDF at {:?}: {error}", path))?;
+    file.flush()
+        .map_err(|error| format!("Failed to flush PDF at {:?}: {error}", path))?;
+    file.sync_all()
+        .map_err(|error| format!("Failed to sync PDF at {:?}: {error}", path))?;
+    drop(file);
+    let size = std::fs::metadata(path)
+        .map_err(|error| format!("Failed to verify PDF at {:?}: {error}", path))?
+        .len();
+    if size != bytes.len() as u64 || size == 0 {
+        return Err(format!(
+            "PDF verification failed: generated {} bytes but the closed source file contains {size} bytes.",
+            bytes.len()
+        ));
+    }
+    Ok(size)
+}
+
+fn temporary_pdf_path(filename: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("rhelo-{}-{filename}", uuid::Uuid::new_v4()))
+}
+
+#[cfg(target_os = "ios")]
+fn present_ios_pdf(app: &tauri::AppHandle, source_path: &Path) -> Result<(bool, String), String> {
+    use block::ConcreteBlock;
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+    use std::ffi::CString;
+    use std::sync::mpsc;
+
+    let path = source_path.to_string_lossy().into_owned();
+    let (sender, receiver) = mpsc::channel::<Result<(bool, String), String>>();
+    let main_sender = sender.clone();
+    app.run_on_main_thread(move || unsafe {
+        let path = match CString::new(path) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = main_sender.send(Err(format!("Invalid PDF path: {error}")));
+                return;
+            }
+        };
+        let ns_path: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String: path.as_ptr()];
+        let file_url: *mut Object = msg_send![class!(NSURL), fileURLWithPath: ns_path];
+        let items: *mut Object = msg_send![class!(NSArray), arrayWithObject: file_url];
+        let controller: *mut Object = msg_send![class!(UIActivityViewController), alloc];
+        let controller: *mut Object =
+            msg_send![controller, initWithActivityItems: items applicationActivities: std::ptr::null::<Object>()];
+
+        let application: *mut Object =
+            msg_send![class!(UIApplication), sharedApplication];
+        let mut window: *mut Object = msg_send![application, keyWindow];
+        if window.is_null() {
+            let windows: *mut Object = msg_send![application, windows];
+            let count: usize = msg_send![windows, count];
+            if count > 0 {
+                window = msg_send![windows, objectAtIndex: 0usize];
+            }
+        }
+        if window.is_null() {
+            let _ = main_sender.send(Err("No iOS window is available for PDF export.".to_string()));
+            return;
+        }
+        let mut presenter: *mut Object = msg_send![window, rootViewController];
+        while !presenter.is_null() {
+            let presented: *mut Object = msg_send![presenter, presentedViewController];
+            if presented.is_null() {
+                break;
+            }
+            presenter = presented;
+        }
+        if presenter.is_null() {
+            let _ = main_sender.send(Err("No iOS view controller is available for PDF export.".to_string()));
+            return;
+        }
+
+        let popover: *mut Object = msg_send![controller, popoverPresentationController];
+        if !popover.is_null() {
+            let source_view: *mut Object = msg_send![presenter, view];
+            let _: () = msg_send![popover, setSourceView: source_view];
+            let _: () = msg_send![popover, setPermittedArrowDirections: 0usize];
+        }
+
+        let completion_sender = sender.clone();
+        let completion = ConcreteBlock::new(
+            move |_activity: *mut Object,
+                  completed: bool,
+                  _returned_items: *mut Object,
+                  error: *mut Object| {
+                if !error.is_null() {
+                    let description: *mut Object = unsafe { msg_send![error, localizedDescription] };
+                    let utf8: *const std::os::raw::c_char =
+                        unsafe { msg_send![description, UTF8String] };
+                    let message = if utf8.is_null() {
+                        "The iOS export interface reported an error.".to_string()
+                    } else {
+                        unsafe { std::ffi::CStr::from_ptr(utf8) }
+                            .to_string_lossy()
+                            .into_owned()
+                    };
+                    let _ = completion_sender.send(Err(message));
+                } else {
+                    let _ = completion_sender.send(Ok((
+                        !completed,
+                        if completed { "completed" } else { "cancelled" }.to_string(),
+                    )));
+                }
+            },
+        )
+        .copy();
+        let _: () = msg_send![controller, setCompletionWithItemsHandler: &*completion];
+        let _: () = msg_send![presenter, presentViewController: controller animated: true completion: std::ptr::null::<Object>()];
+    })
+    .map_err(|error| format!("Failed to schedule the iOS export interface: {error}"))?;
+
+    receiver
+        .recv()
+        .map_err(|error| format!("The iOS export interface closed unexpectedly: {error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn save_session_pdf(
+    title: String,
+    content: String,
+    app: tauri::AppHandle,
+) -> Result<SavedPdf, String> {
+    let bytes = generate_session_pdf(title.clone(), content, app.clone())?;
+    if bytes.len() < 512 || !bytes.starts_with(b"%PDF") {
+        return Err("The generated PDF failed its integrity check.".to_string());
+    }
+
+    let safe_filename = title
+        .trim()
+        .chars()
+        .map(|character| {
+            if matches!(character, '/' | '\\' | ':' | '\0') {
+                '-'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let filename = format!(
+        "{}.pdf",
+        if safe_filename.is_empty() {
+            "session"
+        } else {
+            safe_filename.as_str()
+        }
+    );
+    let source_path = temporary_pdf_path(&filename);
+    let source_file_size = write_verified_pdf(&source_path, &bytes)?;
+
+    #[cfg(target_os = "ios")]
+    {
+        let (cancelled, presentation) = present_ios_pdf(&app, &source_path)?;
+        return Ok(SavedPdf {
+            cancelled,
+            bytes_written: if cancelled { 0 } else { source_file_size },
+            path: Some(source_path.to_string_lossy().into_owned()),
+            generated_bytes: bytes.len(),
+            source_file_size,
+            presentation,
+        });
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let destination = app
+            .dialog()
+            .file()
+            .set_file_name(&filename)
+            .add_filter("PDF Document", &["pdf"])
+            .blocking_save_file();
+        let Some(destination) = destination else {
+            return Ok(SavedPdf {
+                cancelled: true,
+                bytes_written: 0,
+                path: None,
+                generated_bytes: bytes.len(),
+                source_file_size,
+                presentation: "cancelled".to_string(),
+            });
+        };
+        let path = destination
+            .into_path()
+            .map_err(|error| format!("The selected PDF destination is not writable: {error}"))?;
+        let bytes_written = write_verified_pdf(&path, &bytes)?;
+
+        Ok(SavedPdf {
+            cancelled: false,
+            bytes_written,
+            path: Some(path.to_string_lossy().into_owned()),
+            generated_bytes: bytes.len(),
+            source_file_size,
+            presentation: "saved".to_string(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{find_matching_strongs, normalize_lexicon_text, render_session_pdf, PDF_FONTS};
+    use super::{
+        dictionary_rank, find_matching_strongs, lookup_topic_study_context, normalize_lexicon_text,
+        query_occurrences, render_session_pdf, search_dictionary, session_html_to_blocks,
+        PDF_FONTS,
+    };
     use rusqlite::Connection;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -1670,6 +2228,91 @@ mod tests {
     }
 
     #[test]
+    fn ranks_dictionary_headwords_before_definition_matches() {
+        let database = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rhelo.db");
+        let connection = Connection::open(database).expect("test database should open");
+        for query in [
+            "see", "sea", "seed", "grace", "covenant", "david", "edom", "abigail",
+        ] {
+            let results =
+                search_dictionary(&connection, query).expect("dictionary search should succeed");
+            assert!(
+                !results.is_empty(),
+                "{query} should return dictionary results"
+            );
+            let ranks = results
+                .iter()
+                .map(|entry| dictionary_rank(&entry.name, query))
+                .collect::<Vec<_>>();
+            assert!(
+                ranks.windows(2).all(|pair| pair[0] <= pair[1]),
+                "{query} results must be ordered by deterministic rank"
+            );
+        }
+
+        for exact in ["sea", "grace", "covenant", "david", "edom", "abigail"] {
+            let results =
+                search_dictionary(&connection, exact).expect("exact dictionary search should work");
+            assert_eq!(
+                normalize_lexicon_text(&results[0].name),
+                exact,
+                "{exact} should rank its exact headword first"
+            );
+        }
+
+        let see_results =
+            search_dictionary(&connection, "see").expect("see dictionary search should work");
+        assert!(
+            see_results
+                .iter()
+                .position(|entry| entry.name.eq_ignore_ascii_case("Edom"))
+                .unwrap_or(usize::MAX)
+                > 0,
+            "a definition-only Edom match must not lead the see results"
+        );
+    }
+
+    #[test]
+    fn resolves_exact_strongs_occurrences_from_the_selected_identifier() {
+        let database = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rhelo.db");
+        let connection = Connection::open(database).expect("test database should open");
+        let h22 = query_occurrences(&connection, "H22", "en_bsb")
+            .expect("H22 occurrence lookup should succeed");
+        let h30 = query_occurrences(&connection, "H30", "en_bsb")
+            .expect("H30 occurrence lookup should succeed");
+        assert!(h22
+            .iter()
+            .any(|occurrence| occurrence.text_en.contains("Abiel")));
+        assert!(h30
+            .iter()
+            .any(|occurrence| occurrence.text_en.contains("Abihu")));
+        assert_ne!(
+            h22.iter()
+                .map(|occurrence| &occurrence.id)
+                .collect::<Vec<_>>(),
+            h30.iter()
+                .map(|occurrence| &occurrence.id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn resolves_naves_references_from_the_exact_topic_entry() {
+        let database = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rhelo.db");
+        let connection = Connection::open(database).expect("test database should open");
+        let context = lookup_topic_study_context(&connection, "AARON", "en_bsb")
+            .expect("Nave's topic lookup should succeed");
+        assert!(context
+            .references
+            .iter()
+            .any(|reference| reference.id == "EXO.6.16"));
+        assert!(context
+            .references
+            .iter()
+            .all(|reference| !reference.id.is_empty()));
+    }
+
+    #[test]
     fn renders_multilingual_session_pdf() {
         let font_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/fonts");
         let fonts = PDF_FONTS
@@ -1680,14 +2323,56 @@ mod tests {
                 (*kind, bytes)
             })
             .collect::<BTreeMap<_, _>>();
-        let bytes = render_session_pdf(
-            "Languages",
-            "<p>English · Ελληνικά · עברית</p><p>हिन्दी · తెలుగు · മലയാളം · தமிழ்</p>",
-            fonts,
-        )
-        .expect("multilingual PDF should render");
+        let multilingual = "<h1>Languages</h1><p>Hello from Rhelo</p><p>English body text with <strong>bold</strong> and normal text.</p><p>Second paragraph with enough words to exercise line wrapping in the native generator.</p><blockquote>Rich text quotation</blockquote><p>Greek: λόγος · Hebrew: עברית</p><p>Hindi: हिन्दी · Telugu: తెలుగు · Malayalam: മലയാളം · Tamil: தமிழ்</p>";
+        let content = (0..70)
+            .map(|index| format!("{multilingual}<p>Visible multi-page paragraph {index}.</p>"))
+            .collect::<String>();
+        let bytes = render_session_pdf("Languages", &content, fonts)
+            .expect("multilingual PDF should render");
 
         assert!(bytes.starts_with(b"%PDF"));
         assert!(bytes.len() > 1_000);
+        let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../output/pdf/rhelo-pass3-multilingual.pdf");
+        std::fs::create_dir_all(output.parent().expect("PDF output should have a parent"))
+            .expect("PDF output directory should be created");
+        std::fs::write(&output, &bytes).expect("PDF fixture should be written");
+        let blocks = session_html_to_blocks(
+            "<h1>Rich title</h1><p>English body</p><p>λόγος עברית हिन्दी తెలుగు മലയാളം தமிழ்</p>",
+        );
+        assert_eq!(blocks[0].heading_level, 1);
+        assert!(blocks.iter().any(|block| block.text == "English body"));
+        assert!(blocks.iter().any(|block| block.text.contains("λόγος")));
+        assert!(blocks.iter().any(|block| block.text.contains("മലയാളം")));
+    }
+
+    #[test]
+    fn renders_multiple_pages_and_empty_sessions() {
+        let load_fonts = || {
+            let font_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/fonts");
+            PDF_FONTS
+                .iter()
+                .map(|(kind, filename)| {
+                    let bytes = std::fs::read(font_root.join(filename))
+                        .unwrap_or_else(|error| panic!("failed to load {filename}: {error}"));
+                    (*kind, bytes)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let content = (0..240)
+            .map(|index| {
+                format!("<p>Visible paragraph {index} with enough text to wrap across pages.</p>")
+            })
+            .collect::<String>();
+        let long_pdf = render_session_pdf("Long Session", &content, load_fonts())
+            .expect("long PDF should render");
+        assert!(long_pdf.starts_with(b"%PDF"));
+        assert!(long_pdf.len() > 20_000);
+
+        let empty_pdf =
+            render_session_pdf("Empty Session", "", load_fonts()).expect("empty PDF should render");
+        assert!(empty_pdf.starts_with(b"%PDF"));
+        assert!(empty_pdf.len() > 1_000);
+        assert!(long_pdf.len() > empty_pdf.len());
     }
 }

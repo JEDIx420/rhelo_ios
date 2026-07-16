@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager};
-use tts::Tts;
+use tts::{Gender, Tts, Voice};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
 mod research;
@@ -25,6 +25,92 @@ pub(crate) struct AppState {
 
 struct TtsState {
     engine: Mutex<Option<Tts>>,
+    request_id: Mutex<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct TtsVoiceInfo {
+    id: String,
+    name: String,
+    language: String,
+    gender: Option<String>,
+}
+
+fn normalize_tts_language(language: &str) -> Result<&'static str, String> {
+    match language.to_lowercase().replace('_', "-").split('-').next() {
+        Some("en") => Ok("en-US"),
+        Some("he") => Ok("he-IL"),
+        Some("el") => Ok("el-GR"),
+        _ => Err("Rhelo TTS supports English, Hebrew, and Greek only.".to_string()),
+    }
+}
+
+fn voice_matches_language(voice: &Voice, language: &str, exact: bool) -> bool {
+    let candidate = voice
+        .language()
+        .to_string()
+        .to_lowercase()
+        .replace('_', "-");
+    let target = language.to_lowercase();
+    if exact {
+        candidate == target
+    } else {
+        candidate.split('-').next() == target.split('-').next()
+    }
+}
+
+fn select_tts_voice(
+    voices: &[Voice],
+    language: &str,
+    preferred_voice_id: Option<&str>,
+) -> Option<Voice> {
+    if let Some(preferred) = preferred_voice_id {
+        if let Some(voice) = voices.iter().find(|voice| voice.id() == preferred) {
+            return Some(voice.clone());
+        }
+    }
+    const PREFERRED_FEMALE_NAMES: &[&str] = &[
+        "samantha", "ava", "allison", "serena", "karen", "tessa", "martha", "melina",
+    ];
+    voices
+        .iter()
+        .find(|voice| {
+            voice_matches_language(voice, language, true)
+                && voice.gender() == Some(Gender::Female)
+                && PREFERRED_FEMALE_NAMES
+                    .iter()
+                    .any(|name| voice.name().to_lowercase().contains(name))
+        })
+        .or_else(|| {
+            voices.iter().find(|voice| {
+                let name = voice.name().to_lowercase();
+                voice_matches_language(voice, language, true)
+                    && (name.contains("premium") || name.contains("enhanced"))
+            })
+        })
+        .or_else(|| {
+            voices.iter().find(|voice| {
+                voice_matches_language(voice, language, true)
+                    && voice.gender() == Some(Gender::Female)
+            })
+        })
+        .or_else(|| {
+            voices
+                .iter()
+                .find(|voice| voice_matches_language(voice, language, true))
+        })
+        .or_else(|| {
+            voices.iter().find(|voice| {
+                voice_matches_language(voice, language, false)
+                    && voice.gender() == Some(Gender::Female)
+            })
+        })
+        .or_else(|| {
+            voices
+                .iter()
+                .find(|voice| voice_matches_language(voice, language, false))
+        })
+        .cloned()
 }
 
 #[derive(Debug, Serialize)]
@@ -428,6 +514,10 @@ fn prepare_database(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 fn speak_text(
     text: String,
     lang: String,
+    voice_id: Option<String>,
+    rate: Option<f32>,
+    pitch: Option<f32>,
+    volume: Option<f32>,
     tts_state: tauri::State<'_, TtsState>,
 ) -> Result<(), String> {
     let mut tts_guard = tts_state
@@ -437,47 +527,66 @@ fn speak_text(
     let tts = tts_guard
         .as_mut()
         .ok_or_else(|| "TTS_UNAVAILABLE".to_string())?;
-    let target_lang = lang.to_lowercase().replace('_', "-");
-    let base_lang = target_lang.split('-').next().unwrap_or("");
-    if !matches!(base_lang, "en" | "he" | "el") {
-        return Err("Rhelo TTS supports English, Hebrew, and Greek only.".to_string());
+    let target_language = normalize_tts_language(&lang)?;
+    let voices = tts
+        .voices()
+        .map_err(|error| format!("Failed to query installed voices: {error}"))?;
+    let voice = select_tts_voice(&voices, target_language, voice_id.as_deref())
+        .ok_or_else(|| format!("No installed voice matches {target_language}."))?;
+
+    tts.stop()
+        .map_err(|error| format!("Failed to reset speech: {error}"))?;
+    tts.set_voice(&voice)
+        .map_err(|error| format!("Failed to select voice '{}': {error}", voice.name()))?;
+    tts.set_rate(rate.unwrap_or(0.48))
+        .map_err(|error| format!("Failed to set speech rate: {error}"))?;
+    tts.set_pitch(pitch.unwrap_or(1.0))
+        .map_err(|error| format!("Failed to set speech pitch: {error}"))?;
+    tts.set_volume(volume.unwrap_or(1.0))
+        .map_err(|error| format!("Failed to set speech volume: {error}"))?;
+    if let Ok(mut request_id) = tts_state.request_id.lock() {
+        *request_id = request_id.wrapping_add(1);
     }
-
-    let mut voice_found = false;
-    if let Ok(voices) = tts.voices() {
-        if base_lang == "en" {
-            voice_found = true;
-        } else if let Some(voice) = voices.into_iter().find(|v| {
-            let v_lang = v.language().to_lowercase().replace('_', "-");
-            v_lang == target_lang
-                || v_lang.starts_with(&target_lang)
-                || target_lang.starts_with(&v_lang)
-        }) {
-            let _ = tts.set_voice(&voice);
-            voice_found = true;
-        }
-
-        if !voice_found {
-            let mut available = Vec::new();
-            if let Ok(all_voices) = tts.voices() {
-                for av in all_voices {
-                    let av_lang = av.language().to_string();
-                    if !available.contains(&av_lang) {
-                        available.push(av_lang);
-                    }
-                }
-            }
-            return Err(format!(
-                "No voice found for language '{}'. Available languages: {}.",
-                target_lang,
-                available.join(", ")
-            ));
-        }
-    }
-
     tts.speak(text, true)
         .map_err(|e| format!("Speech synthesis failed: {}", e))?;
     Ok(())
+}
+
+#[tauri::command]
+fn list_tts_voices(tts_state: tauri::State<'_, TtsState>) -> Result<Vec<TtsVoiceInfo>, String> {
+    let tts_guard = tts_state
+        .engine
+        .lock()
+        .map_err(|_| "Failed to lock TTS state")?;
+    let tts = tts_guard
+        .as_ref()
+        .ok_or_else(|| "TTS_UNAVAILABLE".to_string())?;
+    let voices = tts
+        .voices()
+        .map_err(|error| format!("Failed to query installed voices: {error}"))?;
+    Ok(voices
+        .into_iter()
+        .filter(|voice| {
+            ["en", "he", "el"].contains(
+                &voice
+                    .language()
+                    .to_string()
+                    .to_lowercase()
+                    .split('-')
+                    .next()
+                    .unwrap_or(""),
+            )
+        })
+        .map(|voice| TtsVoiceInfo {
+            id: voice.id(),
+            name: voice.name(),
+            language: voice.language().to_string(),
+            gender: voice.gender().map(|gender| match gender {
+                Gender::Male => "male".to_string(),
+                Gender::Female => "female".to_string(),
+            }),
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -582,6 +691,7 @@ pub fn run() {
             });
             app.manage(TtsState {
                 engine: Mutex::new(None),
+                request_id: Mutex::new(0),
             });
 
             if let Some(window) = app.get_webview_window("main") {
@@ -694,6 +804,7 @@ pub fn run() {
             fetch_chapter,
             research::search_scripture,
             research::lookup_lexicon,
+            research::lookup_dictionary_study_context,
             research::fetch_research_meta,
             research::fetch_verse_details,
             research::fetch_chapter_map,
@@ -702,15 +813,31 @@ pub fn run() {
             research::fetch_stats,
             research::search_sessions,
             research::generate_session_pdf,
+            research::save_session_pdf,
             fetch_sessions,
             create_session,
             update_session,
             delete_session,
             speak_text,
             stop_speech,
+            list_tts_voices,
             transcribe_audio
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_, _| {});
+}
+
+#[cfg(test)]
+mod tts_tests {
+    use super::normalize_tts_language;
+
+    #[test]
+    fn normalizes_supported_tts_locales_deterministically() {
+        assert_eq!(normalize_tts_language("en").unwrap(), "en-US");
+        assert_eq!(normalize_tts_language("en_GB").unwrap(), "en-US");
+        assert_eq!(normalize_tts_language("he").unwrap(), "he-IL");
+        assert_eq!(normalize_tts_language("el-GR").unwrap(), "el-GR");
+        assert!(normalize_tts_language("fr-FR").is_err());
+    }
 }

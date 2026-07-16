@@ -1,0 +1,7 @@
+{
+  "default": "rhelo-app-icon-1024.png",
+  "bg_color": "#76a2d8",
+  "android_bg": "rhelo-app-icon-1024.png",
+  "android_fg": "rhelo-app-icon-1024.png",
+  "android_fg_scale": 85
+}
