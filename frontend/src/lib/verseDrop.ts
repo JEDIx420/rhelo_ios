@@ -1,6 +1,8 @@
 export interface VerseTranslationLine {
   label: string;
   text: string;
+  translationId?: string;
+  abbreviation?: string;
 }
 
 export interface VerseDragPayload {
@@ -22,10 +24,17 @@ export function readVerseDragPayload(dataTransfer: DataTransfer): VerseDragPaylo
     try {
       const parsed = JSON.parse(structuredPayload) as Partial<VerseDragPayload>;
       if (typeof parsed.verseId === "string" && Array.isArray(parsed.translations)) {
-        const translations = parsed.translations.filter(
-          (item): item is VerseTranslationLine =>
-            typeof item?.label === "string" && typeof item?.text === "string" && item.text.trim().length > 0,
-        );
+        const translations = parsed.translations
+          .filter(
+            (item): item is VerseTranslationLine =>
+              typeof item?.label === "string" && typeof item?.text === "string" && item.text.trim().length > 0,
+          )
+          .map((item) => ({
+            label: item.label,
+            text: item.text,
+            translationId: typeof item.translationId === "string" ? item.translationId : undefined,
+            abbreviation: typeof item.abbreviation === "string" ? item.abbreviation : undefined,
+          }));
         if (translations.length > 0) return { verseId: parsed.verseId, translations };
       }
     } catch (error) {

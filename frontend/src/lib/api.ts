@@ -1,4 +1,4 @@
-import { getStoredEnglishTranslation } from "@/lib/englishTranslations";
+import { getStoredEnglishTranslation } from "./englishTranslations.ts";
 
 const invokeDesktop = async <T>(command: string, args: Record<string, unknown> = {}) => {
   try {
@@ -54,6 +54,18 @@ export async function fetchChapter(book: string, chapter: number): Promise<Chapt
     book,
     chapter,
     translationCode: getStoredEnglishTranslation(),
+  });
+}
+
+export async function fetchChapterForTranslation(
+  book: string,
+  chapter: number,
+  translationCode: string,
+): Promise<ChapterResponse> {
+  return invokeDesktop<ChapterResponse>("fetch_chapter", {
+    book,
+    chapter,
+    translationCode,
   });
 }
 

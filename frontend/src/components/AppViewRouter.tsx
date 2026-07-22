@@ -6,6 +6,7 @@ import SearchView from "@/components/SearchView";
 import SessionsView from "@/components/SessionsView";
 import SettingsView from "@/components/SettingsView";
 import TimelineView from "@/components/TimelineView";
+import CompareTranslationsView from "@/components/CompareTranslationsView";
 
 interface AppViewRouterProps {
   activeView: string;
@@ -35,6 +36,8 @@ export default function AppViewRouter(props: AppViewRouterProps) {
       return <GenealogyView selectedPersonId={props.selectedPersonId} onSelectPerson={props.setSelectedPersonId} onNavigate={props.onNavigate} onViewChange={props.setActiveView} />;
     case "sessions":
       return <SessionsView />;
+    case "compare":
+      return <CompareTranslationsView book={props.book} chapter={props.chapter} setBook={props.setBook} setChapter={props.setChapter} setSelectedVerseId={props.setSelectedVerseId} onViewChange={props.setActiveView} />;
     case "settings":
       return <SettingsView />;
     case "read":

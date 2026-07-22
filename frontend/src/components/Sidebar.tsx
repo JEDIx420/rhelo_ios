@@ -12,10 +12,12 @@ import {
   Settings,
   Notebook,
   Menu,
+  Columns3,
 } from "lucide-react";
 
 const NAV_ITEMS = [
   { id: "read", label: "Read", icon: BookOpen },
+  { id: "compare", label: "Compare", icon: Columns3 },
   { id: "search", label: "Search", icon: Search },
   { id: "map", label: "Maps", icon: Map },
   { id: "timeline", label: "Timeline", icon: Clock },
